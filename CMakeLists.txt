@@ -47,6 +47,8 @@ add_executable(retrieval src/retrieval.c src/dcf/group/u64.c src/dcf/prg/aes128_
 target_compile_definitions(retrieval PRIVATE kLambda=${FSS_kLambda} kBlocks=4)
 target_link_libraries(retrieval PRIVATE dcf OpenSSL::Crypto OpenMP::OpenMP_C)
 
+add_executable(unsecure_bench unsecure/bench.c)
+
 if(BUILD_TESTING)
     add_executable(
         dcf_u64_test src/dcf/dcf_test.cc
