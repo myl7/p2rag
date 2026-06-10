@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #define _POSIX_C_SOURCE 199309L
 
+#include <omp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,7 @@ int main() {
 
     double start = get_time();
 
+#pragma omp parallel for
     for (int i = 0; i < n; ++i) {
         float score = 0.0f;
         const float *doc = docs + (size_t)i * kDim;

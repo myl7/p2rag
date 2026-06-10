@@ -48,6 +48,7 @@ target_compile_definitions(retrieval PRIVATE kLambda=${FSS_kLambda} kBlocks=4)
 target_link_libraries(retrieval PRIVATE dcf OpenSSL::Crypto OpenMP::OpenMP_C)
 
 add_executable(unsecure_bench unsecure/bench.c)
+target_link_libraries(unsecure_bench PRIVATE OpenMP::OpenMP_C)
 
 if(BUILD_TESTING)
     add_executable(

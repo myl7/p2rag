@@ -1,0 +1,3 @@
+[submodule "pir/simplepir"]
+	path = pir/simplepir
+	url = https://github.com/ahenzinger/simplepir
