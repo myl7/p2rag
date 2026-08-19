@@ -13,3 +13,9 @@ venv
 *.png
 *.pdf
 *.pkl
+
+# macOS
+.DS_Store
+
+# The paper is a separate git repository (paper/.git); commit it there.
+paper/
