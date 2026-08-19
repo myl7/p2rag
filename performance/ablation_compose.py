@@ -16,7 +16,7 @@ ceil(r/S) * T.
 
 Outputs: LaTeX ablation table rows + a two-row figure: (a) rounds CDF on
 trec-covid for k = 16 and 1024, (b) per-query server-time composition
-(distance calculation / bisection iterations / verification) on the 6
+(similarity calculation / bisection iterations / verification) on the 6
 datasets at the default k = 16, xi = k.
 """
 
@@ -221,7 +221,7 @@ def main():
     tot = np.array([s[4] for s in shares])
     y = np.arange(len(labels))[::-1]
     axc.barh(y, dot, color=PHASE_COLORS["dot"], edgecolor="white", lw=0.5,
-             height=0.62, label="distance calc.")
+             height=0.62, label="similarity calc.")
     axc.barh(y, itr, left=dot, color=PHASE_COLORS["iter"], edgecolor="white",
              lw=0.5, height=0.62, label="bisection iter.")
     axc.barh(y, ver, left=dot + itr, color=PHASE_COLORS["ver"],
