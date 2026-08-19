@@ -1,0 +1,6 @@
+Retrieval Protocol Benchmark
+N (Docs): 16384
+Dim: 1024
+Steps: 10
+Starting Benchmark...
+Total Time: 223.609447 ms

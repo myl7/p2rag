@@ -1,0 +1,1 @@
+{"ring_dim":16384,"slots":8192,"batchSize":8192,"multDepth":1,"scaleModSize":50,"t_mul_us":23864.505,"t_add_us":465.911,"t_enc_us":16585.629,"t_dec_us":22831.988}
