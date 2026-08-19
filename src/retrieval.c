@@ -175,9 +175,11 @@ int main() {
         volatile uint64_t sink = final_res_share; (void)sink;
     }
     free(d1_buf); free(e1_buf);
+    double dotprod_time_total = get_time() - start_total;
 
     // Loop
     double gen_time_total = 0;
+    double round_time_total = 0;
     for (int s = 0; s < kStep; ++s) {
         // User Gen (Simulated)
         // Cmp.Gen([d_k + delta, p))
@@ -210,6 +212,7 @@ int main() {
 
         // Servers Eval for all docs
         // N ops
+        double t_round_start = get_time();
         #pragma omp parallel for
         for (int i = 0; i < kN; ++i) {
             int tid = omp_get_thread_num();
@@ -230,11 +233,13 @@ int main() {
             volatile uint64_t y_r = group_to_u64(sbuf_r_local);
             (void)y_l; (void)y_r;
         }
+        round_time_total += get_time() - t_round_start;
 
         // Servers return [c] (sum) - ignored in benchmark as lightweight add
     }
 
     // Post-Loop: Cmp.Eval (N ops) for results + Cmp.Eval (1 op) for check
+    double t_verify_start = get_time();
     // 1. Cmp.Eval([d_{c,j}])
     {
          // Assume we use the last generated key or a fixed one (doesn't matter for perf)
@@ -268,8 +273,13 @@ int main() {
         dcf_eval(sbuf_l_local, 0, key_l, z_bits);
         dcf_eval(sbuf_r_local, 0, key_r, z_bits);
     }
+    double verify_time_total = get_time() - t_verify_start;
 
     double end_total = get_time();
+    printf("Dotprod Time: %lf ms\n", dotprod_time_total * 1e3);
+    printf("RoundEval Time: %lf ms\n", round_time_total * 1e3);
+    printf("Gen Time: %lf ms\n", gen_time_total * 1e3);
+    printf("Verify Time: %lf ms\n", verify_time_total * 1e3);
     printf("Total Time: %lf ms\n", (end_total - start_total - gen_time_total) * 1e3);
 
     // Cleanup
