@@ -19,3 +19,6 @@ venv
 
 # The paper is a separate git repository (paper/.git); commit it there.
 paper/
+
+# Local checkouts of third-party code; not part of this repository.
+third_party/
