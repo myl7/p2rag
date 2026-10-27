@@ -15,6 +15,7 @@
 
 #include "common.h"
 #include "prng.h"
+#include "query.h"
 #include "transport.h"
 
 using namespace p2rag;
@@ -71,18 +72,38 @@ int main(int argc, char **argv) {
     if (!out.empty()) outf = fopen(out.c_str(), "w");
 
     uint32_t mismatches_total = 0;
+    uint32_t rejects = 0;
     std::vector<uint64_t> p(m), p0(m), p1(m);
     for (uint32_t q = 0; q < nq; q++) {
         uint8_t qseed[16];
         PrfStream::DeriveKey(seed, 0x7fffffffu + q, qseed);
         GenQueryFixed(qseed, m, p.data());
-        // p shares: p0 uniform, p1 = p - p0.
+        // p shares: p0 uniform, p1 = p - p0. The request (k || p share) is
+        // sent once per query; the servers keep p for every attempt.
         PrfStream(qseed).Bytes((uint64_t)m * 8, (uint64_t)m * 8, (uint8_t *)p0.data());
         for (uint32_t t = 0; t < m; t++) p1[t] = p[t] - p0[t];
-        t0.Send(kPhUser, p0.data(), (size_t)m * 8);
-        t1.Send(kPhUser, p1.data(), (size_t)m * 8);
+        uint8_t req0[4 + (size_t)m * 8], req1[4 + (size_t)m * 8];
+        memcpy(req0, &k, 4);
+        memcpy(req1, &k, 4);
+        memcpy(req0 + 4, p0.data(), (size_t)m * 8);
+        memcpy(req1 + 4, p1.data(), (size_t)m * 8);
+        t0.Send(kPhUser, req0, sizeof(req0));
+        t1.Send(kPhUser, req1, sizeof(req1));
 
-        // Servers reply with k positions + payload shares.
+        // Each server replies with a status byte; on ok follow k positions
+        // + payload shares.
+        uint8_t st0 = 0, st1 = 0;
+        t0.Recv(kPhUser, &st0, 1);
+        t1.Recv(kPhUser, &st1, 1);
+        if (st0 != kReplyOk || st1 != kReplyOk) {
+            rejects += st0 != kReplyOk || st1 != kReplyOk;
+            printf("query %u: REJECT (status %u/%u)\n", q, st0, st1);
+            JsonLine j;
+            j.Add("query", (int64_t)q);
+            j.Add("rejected", (int64_t)1);
+            if (outf != nullptr) fprintf(outf, "%s\n", j.Render().c_str());
+            continue;
+        }
         std::vector<uint32_t> pos0(k), pos1(k);
         std::vector<uint64_t> pl0((size_t)k * 3), pl1((size_t)k * 3);
         t0.Recv(kPhUser, pos0.data(), (size_t)k * 4);
@@ -118,6 +139,7 @@ int main(int argc, char **argv) {
         if (outf != nullptr) fprintf(outf, "%s\n", j.Render().c_str());
     }
     if (outf != nullptr) fclose(outf);
-    printf("user done: %u queries, %u total mismatches\n", nq, mismatches_total);
-    return mismatches_total == 0 ? 0 : 1;
+    printf(
+        "user done: %u queries, %u rejects, %u total mismatches\n", nq, rejects, mismatches_total);
+    return (mismatches_total == 0 && rejects == 0) ? 0 : 1;
 }

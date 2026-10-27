@@ -346,8 +346,15 @@ void DealerMaterial(const std::string &dir, const QueryParams &p, uint32_t qid, 
     h.magic = kMaterialMagic;
     h.version = kMaterialVersion;
     h.N = N;
-    h.k = p.k;
+    // The material serves every k of the generation k's profile class.
+    {
+        const SelProfileEntry *e = FindProfile(p.N, p.k);
+        h.kmin = e->kmin;
+        h.kmax = e->kmax;
+    }
     h.n_levels = 3;
+    h.qid = qid;
+    h.attempt = attempt;
     h.b_bits = (uint32_t)p.IdxBits();
     h.in_bits = (uint32_t)in_bits;
     h.eps = p.eps;
@@ -534,6 +541,73 @@ void DealerMaterial(const std::string &dir, const QueryParams &p, uint32_t qid, 
         PrfStream::DeriveKey(seed, 0xE6, sub);
         WriteKeyPool(
             fd0, fd1, lay.off_f_keys, c.n_final_keys, rho.data(), sub, &peak_bytes, in_bits);
+    }
+
+    // Query-validity section. The dot product opens x = p - a, so
+    // p_n in [-2^16, 2^16] is the arc [L_n, U_n) of Z_{2^64} with
+    // L_n = -a_n - 2^16 and U_n = -a_n + 2^16 + 1, and the norm check opens
+    // v = ||p||^2 + r, so ||p||^2 <= T is the arc [r, r + T + 1). Each arc
+    // gets two plain 64-bit keys (beta = 1) plus a wrap-constant share
+    // c = 1{L > U}; the servers' shares sum to the arc indicator. Also
+    // written: the shares of s_a = sum a_n^2 (each server computes its
+    // share of ||p||^2 = sum x_n^2 + 2 sum x_n a_n + s_a locally) and of
+    // the fresh norm-opening mask r.
+    {
+        const size_t kb64 = DcfKeyBytesW(64);
+        const size_t nv = c.n_valid_keys;  // 2(m + 1)
+        uint64_t r_mask = 0;
+        std::vector<uint64_t> alpha(nv);
+        {
+            // Share-split stream: r, r0, s_a0, then one c0 per arc
+            // (m coordinate arcs + the norm arc).
+            const size_t n_arcs = (size_t)kEmbdim + 1;
+            std::vector<uint64_t> head(4);
+            std::vector<uint32_t> c0(n_arcs), c1(n_arcs);
+            PrfStream::DeriveKey(seed, 0xC1, sub);
+            PrfStream st(sub);
+            st.Bytes(0, 4 * 8, (uint8_t *)head.data());
+            st.Bytes(4 * 8, n_arcs * 4, (uint8_t *)c0.data());
+            r_mask = head[0];
+            const uint64_t r1 = r_mask - head[1];
+            uint64_t sa = 0;
+            for (int t = 0; t < kEmbdim; t++) sa += avec[t] * avec[t];
+            const uint64_t sa1 = sa - head[2];
+            for (int n = 0; n < kEmbdim; n++) {
+                const uint64_t neg_a = 0 - avec[n];
+                alpha[2 * n] = neg_a + kCoordBound + 1;  // U_n
+                alpha[2 * n + 1] = neg_a - kCoordBound;  // L_n
+            }
+            alpha[2 * kEmbdim] = r_mask + kNormBoundSq + 1;  // U_norm
+            alpha[2 * kEmbdim + 1] = r_mask;                 // L_norm
+            for (size_t i = 0; i < n_arcs; i++)
+                c1[i] = (uint32_t)(alpha[2 * i + 1] > alpha[2 * i]) - c0[i];
+            PwriteAll(fd0, &head[2], 8, lay.off_valid_sa);
+            PwriteAll(fd1, &sa1, 8, lay.off_valid_sa);
+            PwriteAll(fd0, &head[1], 8, lay.off_valid_r);
+            PwriteAll(fd1, &r1, 8, lay.off_valid_r);
+            PwriteAll(fd0, c0.data(), n_arcs * 4, lay.off_valid_c);
+            PwriteAll(fd1, c1.data(), n_arcs * 4, lay.off_valid_c);
+        }
+        // Key pairs, seeds from a dedicated pool stream keyed by index.
+        std::vector<uint8_t> k0s(nv * kb64), k1s(nv * kb64);
+        {
+            uint8_t pool_seed[16];
+            PrfStream::DeriveKey(seed, 0xC2, pool_seed);
+#pragma omp parallel
+            {
+                PrfStream prf(pool_seed);
+#pragma omp for schedule(static)
+                for (int64_t i = 0; i < (int64_t)nv; i++) {
+                    uint8_t seeds[32];
+                    prf.Bytes((uint64_t)i * 32, 32, seeds);
+                    DcfGenW(64, alpha[i], 1u, (const uint8_t (*)[16])seeds,
+                        k0s.data() + (size_t)i * kb64, k1s.data() + (size_t)i * kb64);
+                }
+            }
+        }
+        peak_bytes = std::max(peak_bytes, 2 * k0s.size());
+        PwriteAll(fd0, k0s.data(), k0s.size(), lay.off_valid_keys);
+        PwriteAll(fd1, k1s.data(), k1s.size(), lay.off_valid_keys);
     }
 
     if (fsync(fd0) != 0 || fsync(fd1) != 0) {

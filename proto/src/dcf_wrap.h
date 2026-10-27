@@ -13,9 +13,11 @@
 // b = ceil(log2 N), so differences live in Z_{2^(35+b)} and the DCF covers
 // the 34+b low bits. The input width is selected at runtime from the
 // supported set: every width 34 + b for b = 9 to 23, i.e. 43 to 57 bits
-// (N up to 2^23). Any other width fails loudly. Keys use the compact fss
-// layout (Dcf::PackKey): 16 + 20 * in_bits + 4 + ceil(in_bits / 8) bytes,
-// e.g., 1107 B at 54 bits instead of 1776 B. No alignment is required.
+// (N up to 2^23), plus the full 64-bit width for the query-validity
+// interval indicators. Any other width fails loudly. Keys use the compact
+// fss layout (Dcf::PackKey): 16 + 20 * in_bits + 4 + ceil(in_bits / 8)
+// bytes, e.g., 1107 B at 54 bits instead of 1776 B, 1308 B at 64 bits.
+// No alignment is required.
 
 #pragma once
 
@@ -26,7 +28,7 @@ namespace p2rag {
 
 // Smallest and largest supported runtime input width.
 constexpr int kDcfMinBits = 43;
-constexpr int kDcfMaxBits = 57;
+constexpr int kDcfMaxBits = 64;
 
 // Initializes the DCF instances with 4 AES-128 PRG keys. Must be called
 // once per process before Gen/Eval; the same keys must be used by the

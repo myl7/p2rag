@@ -21,6 +21,13 @@ constexpr uint64_t kFixedScale = 1ull << kFixedShift;
 constexpr int kScoreBits = 34;
 constexpr uint64_t kScoreOffset = 1ull << 33;
 constexpr int kEmbdim = 1024;  // m
+// Valid query set: every coordinate |p_n| <= 2^16 and ||p||^2 <= T =
+// floor((1 + 2^-10) * 2^32) = 2^32 + 2^22. An honest quantized unit query
+// has norm at most 2^16 + 16, so it always passes with slack. The
+// coordinate bound keeps ||p||^2, computed mod 2^64, from wrapping
+// (1024 * (2^17)^2 < 2^63), which is what makes the norm check sound.
+constexpr uint64_t kCoordBound = 1ull << 16;
+constexpr uint64_t kNormBoundSq = (1ull << 32) + (1ull << 22);
 
 inline int CeilLog2(uint64_t v) {
     int r = 0;
@@ -74,6 +81,14 @@ private:
 // Fills a fixed-point embedding: n values sampled as normalized Gaussians
 // scaled by 2^kFixedShift, rounded to nearest. Deterministic given seed.
 void GenQueryFixed(const uint8_t seed[16], uint32_t m, uint64_t *out);
+
+// The shared quantizer: normalizes q in float64 and rounds every coordinate
+// to 2^kFixedShift units. The result is a valid query vector: it asserts
+// the rounded norm-squared stays within kNormBoundSq (it always does for
+// finite inputs, since rounding moves the norm by at most sqrt(m)/2 units,
+// so the assert only fires on non-normalized caller bugs). The user and
+// the data owner must call this same function.
+void QuantizeUnit(const double *q, uint32_t m, uint64_t *out);
 
 // Tiny argv helpers: --name value.
 std::string ArgStr(int argc, char **argv, const char *name, const std::string &dflt);

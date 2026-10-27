@@ -4,13 +4,22 @@
 // The material is a single file per server per attempt
 // (<dir>/s<party>/q<qid>a<attempt>.bin): dot-product correlations, the
 // shuffle section, every mask pool and DCF key pool of the selection levels
-// and the final stage. Every value derives from the dealer seed under the
-// p2rag-query domain, so each attempt is an independent draw.
+// and the final stage, and the query-validity section (the interval keys,
+// constants and norm-correlation shares of the malicious-user gate).
+// Every value derives from the dealer seed under the p2rag-query domain,
+// so each attempt is an independent draw.
+//
+// The material depends only on (N, the profile class of the generation k,
+// qid, attempt): the header records the class bounds kmin/kmax, and the
+// servers accept any request k inside them, so a deployment can
+// pre-generate one attempt file per class and serve every k of that class
+// with it.
 
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <string>
 
@@ -46,15 +55,22 @@ struct QueryParams {
     }  // 34 + b
 };
 
-// Number of DCF keys per pool (provisioned).
+// Number of DCF keys per pool (provisioned). The validity pool is separate
+// because its keys are plain 64-bit interval indicators, one pair per
+// coordinate plus one pair for the norm.
 struct MaterialCounts {
     size_t n_samp_keys[3] = {0, 0, 0};  // m(m-1)/2 per level
     size_t n_cand_keys[3] = {0, 0, 0};  // P1: in-m; P2: 2(in-m); F: (in-m)m
     size_t n_final_keys = 0;            // F(F-1)/2
+    size_t n_valid_keys = 0;            // 2(m + 1) interval indicators
     static MaterialCounts For(const QueryParams &p);
-    size_t total_keys() const {
+    // Comparison keys of the selection (the simulator's prov_keys).
+    size_t selection_keys() const {
         return n_samp_keys[0] + n_samp_keys[1] + n_samp_keys[2] + n_cand_keys[0] + n_cand_keys[1] +
             n_cand_keys[2] + n_final_keys;
+    }
+    size_t total_keys() const {
+        return selection_keys() + n_valid_keys;
     }
 };
 
@@ -84,16 +100,22 @@ struct MaterialLayout {
     size_t off_l_skeys[3] = {0, 0, 0};  // sample all-pairs keys
     size_t off_l_ckeys[3] = {0, 0, 0};  // candidate comparison keys
     size_t off_f_masks = 0, off_f_keys = 0;
+    size_t off_valid_keys = 0;  // 2(m+1) plain 64-bit interval keys
+    size_t off_valid_c = 0;     // m+1 wrap-constant shares (Z_{2^32})
+    size_t off_valid_sa = 0;    // share of sum a_n^2 (u64)
+    size_t off_valid_r = 0;     // share of the norm-opening mask r (u64)
 };
 MaterialLayout MaterialLayoutFor(const QueryParams &p, int party);
 
 // Fixed-size material header (written by the dealer, parsed by the reader).
+// kmin/kmax are the profile-class bounds of the generation k: the material
+// serves every k in [kmin, kmax].
 constexpr uint32_t kMaterialMagic = 0x5032524D;  // "P2RM"
-constexpr uint32_t kMaterialVersion = 1;
+constexpr uint32_t kMaterialVersion = 2;
 struct MaterialHeader {
-    uint32_t magic, version, N, k, party, n_levels, b_bits, in_bits, rsv0;
+    uint32_t magic, version, N, kmin, kmax, party, n_levels, b_bits, in_bits, qid, attempt;
     uint32_t lvl_type[3], lvl_m[3], caps[3];
-    uint32_t rsv1[10];
+    uint32_t rsv1[7];
     double eps, z;
 };
 
@@ -107,8 +129,24 @@ public:
     MaterialFile &operator=(const MaterialFile &) = delete;
 
     bool LoadFile(const std::string &path);  // false if missing
+    // The material's own parameters. k is the class-representative k the
+    // dealer generated for (layout and pools do not depend on k); the
+    // request's k must lie in the material's class, which the caller
+    // checks via class kmin/kmax.
     const QueryParams &params() const {
         return p_;
+    }
+    uint32_t class_kmin() const {
+        return kmin_;
+    }
+    uint32_t class_kmax() const {
+        return kmax_;
+    }
+    uint32_t qid() const {
+        return qid_;
+    }
+    uint32_t attempt() const {
+        return attempt_;
     }
 
     // Raw pool views.
@@ -129,6 +167,24 @@ public:
     const uint8_t *f_keys() const {
         return base_ + lay_.off_f_keys;
     }
+    // Validity section: keys interleaved per coordinate as (U_n, L_n) for
+    // n = 0..m-1, then the norm pair (U = r + T + 1, L = r).
+    const uint8_t *valid_keys() const {
+        return base_ + lay_.off_valid_keys;
+    }
+    const uint32_t *valid_c() const {
+        return (const uint32_t *)(base_ + lay_.off_valid_c);
+    }
+    uint64_t valid_sa() const {
+        uint64_t v;
+        memcpy(&v, base_ + lay_.off_valid_sa, 8);
+        return v;
+    }
+    uint64_t valid_r() const {
+        uint64_t v;
+        memcpy(&v, base_ + lay_.off_valid_r, 8);
+        return v;
+    }
     const MaterialLayout &layout() const {
         return lay_;
     }
@@ -146,6 +202,9 @@ public:
     void ConsumeDot() {
         used_bytes_ += (size_t)p_.N * 8 + (size_t)kEmbdim * 8;
     }
+    void ConsumeValidity() {
+        used_bytes_ += c_.n_valid_keys * DcfKeyBytesW(64) + (size_t)(kEmbdim + 1) * 4 + 2 * 8;
+    }
     size_t provisioned_bytes() const {
         return lay_.total;
     }
@@ -158,7 +217,9 @@ private:
     size_t map_len_ = 0;
     int fd_ = -1;
     QueryParams p_{};
+    uint32_t kmin_ = 0, kmax_ = 0, qid_ = 0, attempt_ = 0;
     MaterialLayout lay_{};
+    MaterialCounts c_{};
     size_t used_bytes_ = 0;
 };
 

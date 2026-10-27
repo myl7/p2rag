@@ -71,6 +71,9 @@ public:
     const uint64_t *B_ptr() const {
         return B_;
     }
+    uint32_t N() const {
+        return N_;
+    }
     void Pretouch();
 
 private:

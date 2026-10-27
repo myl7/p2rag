@@ -85,6 +85,23 @@ std::string JsonLine::Render() const {
     return s;
 }
 
+void QuantizeUnit(const double *q, uint32_t m, uint64_t *out) {
+    double norm = 0;
+    for (uint32_t i = 0; i < m; i++) norm += q[i] * q[i];
+    norm = sqrt(norm);
+    for (uint32_t i = 0; i < m; i++) {
+        long long v = llrint(q[i] / norm * (double)kFixedScale);
+        out[i] = (uint64_t)v;
+    }
+    uint64_t nsq = 0;
+    for (uint32_t i = 0; i < m; i++) nsq += out[i] * out[i];
+    if (nsq > kNormBoundSq) {
+        fprintf(stderr, "quantized norm-squared %llu exceeds the valid-query bound\n",
+            (unsigned long long)nsq);
+        abort();
+    }
+}
+
 void GenQueryFixed(const uint8_t seed[16], uint32_t m, uint64_t *out) {
     PrfStream prg(seed);
     // Box-Muller over pairs of uniforms from the PRF stream.
@@ -99,13 +116,7 @@ void GenQueryFixed(const uint8_t seed[16], uint32_t m, uint64_t *out) {
         z[2 * i] = r * cos(2.0 * M_PI * u2);
         z[2 * i + 1] = r * sin(2.0 * M_PI * u2);
     }
-    double norm = 0;
-    for (uint32_t i = 0; i < m; i++) norm += z[i] * z[i];
-    norm = sqrt(norm);
-    for (uint32_t i = 0; i < m; i++) {
-        long long v = llrint(z[i] / norm * (double)kFixedScale);
-        out[i] = (uint64_t)v;
-    }
+    QuantizeUnit(z.data(), m, out);
 }
 
 std::vector<uint8_t> PlainTopK(

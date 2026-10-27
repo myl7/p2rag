@@ -360,7 +360,7 @@ def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
         port_peer, port_u0, port_u1 = ports
         cmd0 = (f"numactl --physcpubind=0-35 --preferred=0 "
                 f"{BIN}/p2rag_server --party 0 --setup-dir {setup} "
-                f"--qdir {tmp_setup} --N {N} --k {k} --queries 1 "
+                f"--qdir {tmp_setup} --N {N} --queries 1 "
                 f"--qid-start {qid} --peer-port {port_peer} "
                 f"--user-port {port_u0} --threads {threads} "
                 f"--delay-ns {delay_ns} --bw-bytes-per-s {int(bw_bps)} "
@@ -368,7 +368,7 @@ def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
         cmd0_ref[0] = cmd0
         cmd1 = (f"numactl --physcpubind=36-71 --preferred=1 "
                 f"{BIN}/p2rag_server --party 1 --setup-dir {setup} "
-                f"--qdir {tmp_setup} --N {N} --k {k} --queries 1 "
+                f"--qdir {tmp_setup} --N {N} --queries 1 "
                 f"--qid-start {qid} --peer-host 127.0.0.1 "
                 f"--peer-port {port_peer} --user-port {port_u1} "
                 f"--threads {threads} --delay-ns {delay_ns} "

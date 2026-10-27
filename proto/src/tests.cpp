@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -241,8 +242,15 @@ void TestShuffle() {
             B2[4 * i + w] = A2[4 * pi1[i] + w] - R2[4 * i + w];
         }
     std::vector<uint64_t> w0 = x0, w1 = x1;
-    RunPair([&](Transport *tp) { ShuffleRecv(*tp, kPhShuffle, w0, B1.data(), pi0.data(), N); },
-        [&](Transport *tp) { ShuffleSend(*tp, kPhShuffle, w1, A1.data(), R1.data(), N); });
+    uint64_t trail_in = 0x123456789abcdef0, trail_out = 0;
+    RunPair(
+        [&](Transport *tp) {
+            ShuffleRecv(*tp, kPhShuffle, w0, B1.data(), pi0.data(), N, &trail_out);
+        },
+        [&](Transport *tp) {
+            ShuffleSend(*tp, kPhShuffle, w1, A1.data(), R1.data(), N, trail_in);
+        });
+    CHECK(trail_out == trail_in);  // the trailing share word rides the step
     bool okA = true;
     for (uint32_t i = 0; i < N; i++)
         for (size_t wd = 0; wd < 4; wd++) {
@@ -250,8 +258,15 @@ void TestShuffle() {
             uint64_t got = w0[4 * i + wd] + w1[4 * i + wd];
             if (got != want) okA = false;
         }
-    RunPair([&](Transport *tp) { ShuffleSend(*tp, kPhShuffle, w0, A2.data(), R2.data(), N); },
-        [&](Transport *tp) { ShuffleRecv(*tp, kPhShuffle, w1, B2.data(), pi1.data(), N); });
+    RunPair(
+        [&](Transport *tp) {
+            ShuffleSend(*tp, kPhShuffle, w0, A2.data(), R2.data(), N, trail_in + 1);
+        },
+        [&](Transport *tp) {
+            uint64_t t = 0;
+            ShuffleRecv(*tp, kPhShuffle, w1, B2.data(), pi1.data(), N, &t);
+            CHECK(t == trail_in + 1);
+        });
     bool ok = okA;
     for (uint32_t i = 0; i < N && ok; i++) {
         uint32_t src = pi0[pi1[i]];
@@ -304,6 +319,78 @@ void TestCompact() {
     printf("compact (43 bits): %s\n", ok ? "ok" : "FAIL");
 }
 
+// The interval-arc identity ok = 1{x < U} - 1{x < L} + 1{L > U} (all in
+// Z_{2^32}) reconstructs the arc indicator 1{L <= x < U} with and without
+// wrap-around. Exhaustive on a small ring, then at the wrap boundaries of
+// Z_{2^64} with the real 64-bit DCF.
+void TestIntervalIdentity() {
+    int fails = 0, total = 0;
+    for (uint32_t L = 0; L < 16; L++)
+        for (uint32_t U = 0; U < 16; U++)
+            for (uint32_t x = 0; x < 16; x++) {
+                uint32_t ok = (x < U) - (x < L) + (L > U ? 1u : 0u);
+                uint32_t want =
+                    (L <= U) ? (uint32_t)(L <= x && x < U) : (uint32_t)(x >= L || x < U);
+                total++;
+                if (ok != want) fails++;
+            }
+    CHECK(fails == 0);
+    printf("interval identity (ring 2^4, exhaustive): %d/%d failed -> %s\n", fails, total,
+        fails == 0 ? "ok" : "FAIL");
+
+    // Real 64-bit DCF pairs at the Z_{2^64} wrap boundaries: the share sum
+    // must equal the arc indicator for x on and around the boundaries.
+    std::mt19937_64 rng(31415);
+    const uint64_t edges[6] = {0, 1, (1ull << 63) - 1, 1ull << 63, ~1ull, ~0ull};
+    const size_t kb = DcfKeyBytesW(64);
+    fails = 0;
+    total = 0;
+    for (uint64_t base : edges)
+        for (int64_t dl = -1; dl <= 1; dl++)
+            for (int64_t du = -1; du <= 1; du++) {
+                uint64_t L = base + (uint64_t)dl, U = base + (uint64_t)du;
+                uint8_t seeds[32], seeds2[32];
+                for (auto &b : seeds) b = (uint8_t)rng();
+                for (auto &b : seeds2) b = (uint8_t)rng();
+                std::vector<uint8_t> kU0(kb), kU1(kb), kL0(kb), kL1(kb);
+                DcfGenW(64, U, 1u, (const uint8_t (*)[16])seeds, kU0.data(), kU1.data());
+                DcfGenW(64, L, 1u, (const uint8_t (*)[16])seeds2, kL0.data(), kL1.data());
+                for (uint64_t x : {L, L == U ? U : (U - 1), U, base, rng()}) {
+                    uint32_t yU = DcfEvalW(64, 0, kU0.data(), x) + DcfEvalW(64, 1, kU1.data(), x);
+                    uint32_t yL = DcfEvalW(64, 0, kL0.data(), x) + DcfEvalW(64, 1, kL1.data(), x);
+                    uint32_t ok = yU - yL + (uint32_t)(L > U);
+                    uint32_t want =
+                        (L <= U) ? (uint32_t)(L <= x && x < U) : (uint32_t)(x >= L || x < U);
+                    total++;
+                    if (ok != want) fails++;
+                }
+            }
+    CHECK(fails == 0);
+    printf("interval identity (64-bit DCF at wrap boundaries): %d/%d failed -> %s\n", fails, total,
+        fails == 0 ? "ok" : "FAIL");
+}
+
+// 64-bit DCF point evaluation at the domain edges: y0 + y1 = 1{x < alpha}
+// for x and alpha in {0, 1, 2^63, 2^64 - 1}.
+void TestDcf64Edges() {
+    std::mt19937_64 rng(2718);
+    const uint64_t vs[4] = {0, 1, 1ull << 63, ~0ull};
+    const size_t kb = DcfKeyBytesW(64);
+    int fails = 0, total = 0;
+    for (uint64_t alpha : vs)
+        for (uint64_t x : vs) {
+            uint8_t seeds[32];
+            for (auto &b : seeds) b = (uint8_t)rng();
+            std::vector<uint8_t> k0(kb), k1(kb);
+            DcfGenW(64, alpha, 1u, (const uint8_t (*)[16])seeds, k0.data(), k1.data());
+            uint32_t y = DcfEvalW(64, 0, k0.data(), x) + DcfEvalW(64, 1, k1.data(), x);
+            total++;
+            if (y != (x < alpha ? 1u : 0u)) fails++;
+        }
+    CHECK(fails == 0);
+    printf("64-bit DCF edges: %d/%d failed -> %s\n", fails, total, fails == 0 ? "ok" : "FAIL");
+}
+
 // The profile table: unique class coverage per N, no gaps, and no profile
 // for unsupported k.
 void TestProfiles() {
@@ -326,7 +413,7 @@ void TestProfiles() {
         const SelProfileEntry &e = SelProfiles()[i];
         QueryParams p = QueryParams::FromProfile(e.N, e.kmin);
         // Provisioned key count matches the simulator's prov_keys per row.
-        CHECK(MaterialCounts::For(p).total_keys() == e.prov_keys);
+        CHECK(MaterialCounts::For(p).selection_keys() == e.prov_keys);
     }
     QueryParams p = QueryParams::FromProfile(1024, 20);
     CHECK(p.InBits() == 44);
@@ -380,7 +467,8 @@ bool RunE2e(const E2eCtx &ctx, uint32_t N, uint32_t k,
                     ksh[0].data(), p0.data(), mat, *tp, &st[0], &positions[0], &payload[0]);
                 st[0].used_bytes += mat.used_bytes();
                 if (rc != QueryStatus::kRestart) {
-                    rc_int = (rc == QueryStatus::kComplete) ? 1 : -3;
+                    rc_int =
+                        (rc == QueryStatus::kComplete) ? 1 : (rc == QueryStatus::kReject ? -5 : -3);
                     attempts_used = att + 1;
                 }
                 if (rc == QueryStatus::kRestart && att + 1 == attempt_params.size()) {
@@ -623,6 +711,401 @@ void TestE2e() {
     // exhaustive k hits them with probability eps per level per attempt,
     // so require the total over all levels.
     CHECK(cov.fin_lvl[0] + cov.fin_lvl[1] + cov.fin_lvl[2] > 0);
+}
+
+// ---- Query-validity gate tests. ----
+
+// Runs the gate arithmetic for a full query vector p against two loaded
+// material files (both parties over loopback, exactly the share flow of
+// the protocol) and returns the opened e (mod 2^32).
+uint32_t RunGateE(MaterialFile &m0, MaterialFile &m1, const uint64_t *p, std::mt19937_64 &rng) {
+    std::vector<uint64_t> p0(kEmbdim), p1(kEmbdim);
+    for (int t = 0; t < kEmbdim; t++) {
+        p0[t] = rng();
+        p1[t] = p[t] - p0[t];
+    }
+    uint32_t e0 = 0, e1 = 0;
+    RunPair(
+        [&](Transport *tp) {
+            std::vector<uint64_t> x(kEmbdim), xr(kEmbdim);
+            for (int t = 0; t < kEmbdim; t++) x[t] = p0[t] - m0.a_share[t];
+            tp->Exchange(kPhDot, x.data(), kEmbdim * 8, xr.data(), kEmbdim * 8);
+            for (int t = 0; t < kEmbdim; t++) x[t] += xr[t];
+            uint32_t ec = ValidityCoordShare(0, x.data(), m0);
+            uint64_t vs = ValidityNormOpenShare(0, x.data(), m0), vp = 0;
+            tp->Exchange(kPhShuffle, &vs, 8, &vp, 8);
+            e0 = ec + ValidityNormArcShare(0, vs + vp, m0);
+        },
+        [&](Transport *tp) {
+            std::vector<uint64_t> x(kEmbdim), xr(kEmbdim);
+            for (int t = 0; t < kEmbdim; t++) x[t] = p1[t] - m1.a_share[t];
+            tp->Exchange(kPhDot, x.data(), kEmbdim * 8, xr.data(), kEmbdim * 8);
+            for (int t = 0; t < kEmbdim; t++) x[t] += xr[t];
+            uint32_t ec = ValidityCoordShare(1, x.data(), m1);
+            uint64_t vs = ValidityNormOpenShare(1, x.data(), m1), vp = 0;
+            tp->Exchange(kPhShuffle, &vs, 8, &vp, 8);
+            e1 = ec + ValidityNormArcShare(1, vs + vp, m1);
+        });
+    return e0 + e1;
+}
+
+// One full attempt pair on a given full query vector; returns the pair of
+// status codes (both must reject for invalid p, since the gate decision
+// does not depend on the party).
+void RunAttemptWithP(const E2eCtx &ctx, uint32_t N, const QueryParams &qp, uint32_t qid,
+    const uint64_t *p, std::mt19937_64 &rng, QueryStatus *rc0, QueryStatus *rc1) {
+    std::vector<uint64_t> p0(kEmbdim), p1(kEmbdim);
+    for (int t = 0; t < kEmbdim; t++) {
+        p0[t] = rng();
+        p1[t] = p[t] - p0[t];
+    }
+    std::vector<uint64_t> ksh[2];
+    for (int pr = 0; pr < 2; pr++) {
+        std::string kd =
+            ReadFileBytes(ctx.setup_dir + "/s" + std::to_string(pr) + "/K.bin", (size_t)N * 16);
+        ksh[pr].resize((size_t)N * 2);
+        memcpy(ksh[pr].data(), kd.data(), kd.size());
+    }
+    DealerMaterial(ctx.setup_dir, qp, qid, 0, (const uint8_t *)"gate-reject-seed0", nullptr);
+    std::vector<uint32_t> positions[2];
+    std::vector<uint64_t> payload[2];
+    QueryStats st[2];
+    *rc0 = *rc1 = QueryStatus::kError;
+    RunPair(
+        [&](Transport *tp) {
+            CorpusShares s(0, N, kEmbdim, ctx.setup_dir, 4);
+            MaterialFile mat;
+            if (!mat.LoadFile(ctx.setup_dir + "/s0/q" + std::to_string(qid) + "a0.bin")) return;
+            QueryStats one;
+            QueryStatus rc = RunQueryAttempt(0, qp, s.E_ptr(), s.B_ptr(), ksh[0].data(), p0.data(),
+                mat, *tp, &one, &positions[0], &payload[0]);
+            *rc0 = rc;
+        },
+        [&](Transport *tp) {
+            CorpusShares s(1, N, kEmbdim, ctx.setup_dir, 4);
+            MaterialFile mat;
+            if (!mat.LoadFile(ctx.setup_dir + "/s1/q" + std::to_string(qid) + "a0.bin")) return;
+            QueryStats one;
+            QueryStatus rc = RunQueryAttempt(1, qp, s.E_ptr(), s.B_ptr(), ksh[1].data(), p1.data(),
+                mat, *tp, &one, &positions[1], &payload[1]);
+            *rc1 = rc;
+        });
+    for (int pr = 0; pr < 2; pr++) {
+        std::string f =
+            ctx.setup_dir + "/s" + std::to_string(pr) + "/q" + std::to_string(qid) + "a0.bin";
+        if (unlink(f.c_str()) != 0 && errno != ENOENT)
+            fprintf(stderr, "unlink %s failed\n", f.c_str());
+    }
+}
+
+// The gate on real dealer material: honest queries pass, boundary and
+// wrap vectors fail, and the full protocol rejects an invalid p before
+// any selection runs.
+void TestValidityGate() {
+    char tmpl[] = "/dev/shm/p2rag-impl-gate-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    uint8_t seed[16] = {11, 11, 11, 11};
+    const uint32_t N = 512;
+    DealerSetup(dir, N, kEmbdim, 0, seed);
+    E2eCtx ctx;
+    ctx.setup_dir = dir;
+    ctx.meta = LoadSetupMeta(dir);
+    EnsureDcfInit(ctx.meta);
+    const QueryParams qp = QueryParams::FromProfile(N, 16);
+    std::mt19937_64 rng(6060);
+
+    // 10^4 honest quantized unit queries over 5 fresh materials.
+    int bad = 0, done = 0;
+    for (uint32_t qid = 0; qid < 5; qid++) {
+        DealerMaterial(dir, qp, qid, 0, seed, nullptr);
+        MaterialFile m0, m1;
+        CHECK(m0.LoadFile(dir + "/s0/q" + std::to_string(qid) + "a0.bin"));
+        CHECK(m1.LoadFile(dir + "/s1/q" + std::to_string(qid) + "a0.bin"));
+        for (int i = 0; i < 2000; i++) {
+            std::vector<uint64_t> p(kEmbdim);
+            uint8_t qs[16];
+            PrfStream(seed).Bytes((uint64_t)(qid * 2000 + i) * 16 + 1048576, 16, qs);
+            GenQueryFixed(qs, kEmbdim, p.data());
+            uint32_t e = RunGateE(m0, m1, p.data(), rng);
+            done++;
+            if (e != kEmbdim + 1) bad++;
+        }
+        for (int pr = 0; pr < 2; pr++)
+            unlink(
+                (dir + "/s" + std::to_string(pr) + "/q" + std::to_string(qid) + "a0.bin").c_str());
+    }
+    CHECK(bad == 0);
+    printf("validity gate honest queries: %d/%d passed -> %s\n", done - bad, done,
+        bad == 0 ? "ok" : "FAIL");
+
+    // Boundaries and wraps against one material.
+    DealerMaterial(dir, qp, 90, 0, seed, nullptr);
+    MaterialFile m0, m1;
+    CHECK(m0.LoadFile(dir + "/s0/q90a0.bin"));
+    CHECK(m1.LoadFile(dir + "/s1/q90a0.bin"));
+    struct Case {
+        const char *name;
+        int64_t c0, c1;  // first two coordinates; the rest are zero
+        bool valid;
+    };
+    const Case cases[] = {
+        {"norm == T", 1ll << 16, 2048, true},          // 2^32 + 2^22 exactly
+        {"norm == T + 4097", 1ll << 16, 2049, false},  // 2^32 + 2049^2
+        {"coord +2^16", 1ll << 16, 0, true},
+        {"coord +(2^16+1)", (1ll << 16) + 1, 0, false},
+        {"coord -2^16", -(1ll << 16), 0, true},
+        {"coord -(2^16+1)", -(1ll << 16) - 1, 0, false},
+        {"wrap coord 2^63", (int64_t)1 << 63, 0, false},
+        {"wrap coord 2^64-2^16-1", (int64_t)(~0ull - (1ull << 16)), 0, false},
+        {"wrap norm (2^32 coord)", 1ll << 32, 0, false},  // true norm 2^64, mod 0
+        {"attack p = 2^34 e_0", (int64_t)1 << 34, 0, false},
+    };
+    int bfail = 0;
+    for (const Case &c : cases) {
+        std::vector<uint64_t> p(kEmbdim, 0);
+        p[0] = (uint64_t)c.c0;
+        if (c.c1 != 0) p[1] = (uint64_t)c.c1;
+        uint32_t e = RunGateE(m0, m1, p.data(), rng);
+        bool got = e == kEmbdim + 1;
+        // Every invalid case violates exactly one indicator, so e == m.
+        bool exact = got == c.valid && (!c.valid || e == kEmbdim + 1) && (c.valid || e == kEmbdim);
+        if (!exact) bfail++;
+        printf("validity boundary %-22s e-1024=%u want %s -> %s\n", c.name, e - kEmbdim,
+            c.valid ? "pass" : "reject", exact ? "ok" : "FAIL");
+    }
+    CHECK(bfail == 0);
+
+    // The full protocol rejects an invalid p (the 2^34 e_n attack) on both
+    // servers, before any selection runs.
+    {
+        std::vector<uint64_t> p(kEmbdim, 0);
+        p[0] = 1ull << 34;
+        QueryStatus rc0, rc1;
+        RunAttemptWithP(ctx, N, qp, 91, p.data(), rng, &rc0, &rc1);
+        CHECK(rc0 == QueryStatus::kReject && rc1 == QueryStatus::kReject);
+        printf("full protocol rejects p = 2^34 e_n: %s\n",
+            rc0 == QueryStatus::kReject && rc1 == QueryStatus::kReject ? "ok" : "FAIL");
+    }
+    std::string cmd = "rm -rf " + dir;
+    if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+}
+
+// The 2^34 e_n attack in plaintext: with p = 2^34 * e_n, the composite key
+// w_j = ((d_j + 2^33) << b) + j reduced to 35 + b bits depends only on the
+// lowest bit of X_jn and on j, so the selection is a function of one
+// embedding bit per document. A wrap-aware fixed-point model of the server
+// computation shows the invariance (even changes to column n leave the
+// output unchanged; lowest-bit flips change it); the gate test above shows
+// the real protocol rejects this p.
+void TestPlaintextAttack() {
+    const uint32_t N = 512, k = 256;
+    const int b = CeilLog2(N);
+    const uint64_t wmask = (1ull << (35 + b)) - 1;
+    std::vector<uint64_t> X((size_t)N * kEmbdim, 0), p(kEmbdim, 0);
+    p[0] = 1ull << 34;
+    // Column 0 carries the lowest-bit pattern: bit 1 exactly for the lower
+    // half of the documents; everything else stays out of the dot product
+    // (p_t = 0 for t != 0).
+    for (uint32_t j = 0; j < N; j++) X[(size_t)j * kEmbdim] = (j < N / 2) ? 3 : 2;
+    auto ModelTopK = [&](const std::vector<uint64_t> &Xv) {
+        std::vector<std::pair<uint64_t, uint32_t>> keys(N);
+        for (uint32_t j = 0; j < N; j++) {
+            uint64_t d = Xv[(size_t)j * kEmbdim] * p[0];
+            uint64_t w = ((d + (1ull << 33)) << b) + j;
+            keys[j] = {w & wmask, j};
+        }
+        std::nth_element(keys.begin(), keys.begin() + k, keys.end(), std::greater<>());
+        std::vector<uint8_t> sel(N, 0);
+        for (uint32_t i = 0; i < k; i++) sel[keys[i].second] = 1;
+        return sel;
+    };
+    std::vector<uint8_t> base = ModelTopK(X);
+    // The upper half (bit 1) is selected: the output is a function of the
+    // lowest bit of column 0 and the index.
+    bool shape_ok = true;
+    for (uint32_t j = 0; j < N; j++)
+        if (base[j] != (uint8_t)(j < N / 2)) shape_ok = false;
+    CHECK(shape_ok);
+    // Adding even amounts to column 0 leaves the output unchanged.
+    std::vector<uint64_t> X2 = X;
+    std::mt19937_64 rng(777);
+    for (uint32_t j = 0; j < N; j++) X2[(size_t)j * kEmbdim] += 2 * (rng() % 1000);
+    CHECK(ModelTopK(X2) == base);
+    // Flipping the lowest bit of one selected document moves it across the
+    // cut: doc 255 drops out and the best bit-0 doc (the largest index,
+    // doc 511) enters.
+    std::vector<uint64_t> X3 = X;
+    X3[255 * kEmbdim] = 2;  // was 3
+    std::vector<uint8_t> flipped = ModelTopK(X3);
+    CHECK(flipped != base);
+    CHECK(flipped[255] == 0 && flipped[511] == 1 && base[255] == 1 && base[511] == 0);
+    printf("plaintext 2^34 e_n attack model: bit-only selection -> %s\n",
+        shape_ok && ModelTopK(X2) == base && flipped != base ? "ok" : "FAIL");
+}
+
+// End-to-end over the real user-server transports: a rejected query
+// returns the reject status at the fixed point, the next query on the same
+// connection works, and a request whose k differs between the two servers
+// is rejected the same way.
+void TestServeE2E() {
+    char tmpl[] = "/dev/shm/p2rag-impl-serve-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    uint8_t seed[16] = {13, 13, 13, 13};
+    const uint32_t N = 1024;
+    DealerSetup(dir, N, kEmbdim, 0, seed);
+    E2eCtx ctx;
+    ctx.setup_dir = dir;
+    ctx.meta = LoadSetupMeta(dir);
+    EnsureDcfInit(ctx.meta);
+    const QueryParams qp1 = QueryParams::FromProfile(N, 16);  // class 1..16
+    const QueryParams qp2 = QueryParams::FromProfile(N, 17);  // class 17..32
+    std::vector<uint64_t> ksh[2];
+    for (int pr = 0; pr < 2; pr++) {
+        std::string kd = ReadFileBytes(dir + "/s" + std::to_string(pr) + "/K.bin", (size_t)N * 16);
+        ksh[pr].resize((size_t)N * 2);
+        memcpy(ksh[pr].data(), kd.data(), kd.size());
+    }
+    std::mt19937_64 rng(999);
+
+    // One user request: k + this party's p share.
+    auto BuildReq = [&](uint32_t k, const std::vector<uint64_t> &pshare) {
+        std::vector<uint8_t> req(4 + (size_t)kEmbdim * 8);
+        memcpy(req.data(), &k, 4);
+        memcpy(req.data() + 4, pshare.data(), (size_t)kEmbdim * 8);
+        return req;
+    };
+    auto SharesOf = [&](const std::vector<uint64_t> &p, std::mt19937_64 &r) {
+        std::vector<uint64_t> p0(kEmbdim);
+        for (int t = 0; t < kEmbdim; t++) p0[t] = r();
+        std::vector<uint64_t> p1(kEmbdim);
+        for (int t = 0; t < kEmbdim; t++) p1[t] = p[t] - p0[t];
+        return std::make_pair(p0, p1);
+    };
+    std::vector<uint64_t> honest(kEmbdim), attack(kEmbdim, 0);
+    GenQueryFixed((const uint8_t *)"serve-honest-q", kEmbdim, honest.data());
+    attack[0] = 1ull << 34;
+
+    // --- Part 1: honest query, rejected query, honest query again, all on
+    // one connection pair. Material: class 1 for qids 0..2.
+    for (uint32_t qid = 0; qid < 3; qid++) DealerMaterial(dir, qp1, qid, 0, seed, nullptr);
+    {
+        PairRun peer, u0, u1;
+        std::atomic<bool> ok0{true}, ok1{true};
+        auto srv = [&](int party, Transport *user, Transport *peert, std::atomic<bool> &ok) {
+            CorpusShares s(party, N, kEmbdim, dir, 4);
+            for (uint32_t qid = 0; qid < 3; qid++) {
+                QueryStats st;
+                if (ServeUserQuery(party, s, ksh[party].data(), dir, qid, 1, *user, *peert, &st) !=
+                    ServeResult::kServed)
+                    ok = false;
+            }
+        };
+        std::thread t0(srv, 0, u0.t0.get(), peer.t0.get(), std::ref(ok0));
+        std::thread t1(srv, 1, u1.t0.get(), peer.t1.get(), std::ref(ok1));
+        uint8_t st0 = 0, st1 = 0;
+        // q0: honest.
+        auto pr = SharesOf(honest, rng);
+        u0.t1->Send(kPhUser, BuildReq(16, pr.first).data(), 4 + (size_t)kEmbdim * 8);
+        u1.t1->Send(kPhUser, BuildReq(16, pr.second).data(), 4 + (size_t)kEmbdim * 8);
+        u0.t1->Recv(kPhUser, &st0, 1);
+        u1.t1->Recv(kPhUser, &st1, 1);
+        CHECK(st0 == kReplyOk && st1 == kReplyOk);
+        std::vector<uint32_t> pos(16);
+        std::vector<uint64_t> pl((size_t)16 * 3);
+        u0.t1->Recv(kPhUser, pos.data(), 64);
+        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        u1.t1->Recv(kPhUser, pos.data(), 64);
+        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        // q1: attack vector -> both reject.
+        pr = SharesOf(attack, rng);
+        u0.t1->Send(kPhUser, BuildReq(16, pr.first).data(), 4 + (size_t)kEmbdim * 8);
+        u1.t1->Send(kPhUser, BuildReq(16, pr.second).data(), 4 + (size_t)kEmbdim * 8);
+        u0.t1->Recv(kPhUser, &st0, 1);
+        u1.t1->Recv(kPhUser, &st1, 1);
+        CHECK(st0 == kReplyReject && st1 == kReplyReject);
+        // q2: honest again on the same connection.
+        pr = SharesOf(honest, rng);
+        u0.t1->Send(kPhUser, BuildReq(16, pr.first).data(), 4 + (size_t)kEmbdim * 8);
+        u1.t1->Send(kPhUser, BuildReq(16, pr.second).data(), 4 + (size_t)kEmbdim * 8);
+        u0.t1->Recv(kPhUser, &st0, 1);
+        u1.t1->Recv(kPhUser, &st1, 1);
+        CHECK(st0 == kReplyOk && st1 == kReplyOk);
+        u0.t1->Recv(kPhUser, pos.data(), 64);
+        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        u1.t1->Recv(kPhUser, pos.data(), 64);
+        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        t0.join();
+        t1.join();
+        CHECK(ok0 && ok1);
+        printf("serve e2e: reject at fixed point, next query works -> %s\n",
+            ok0 && ok1 ? "ok" : "FAIL");
+    }
+
+    // --- Part 2: k differs between the servers (16 vs 17, both in-table
+    // at N = 1024). S0 runs class-1 material, S1 class-2 material for qid
+    // 0; both reach the fixed point, the public-input hashes disagree, and
+    // both reject. qid 1 is class 1 on both sides and completes.
+    {
+        char tmplA[] = "/dev/shm/p2rag-impl-serve-XXXXXX";
+        char tmplB[] = "/dev/shm/p2rag-impl-serve-XXXXXX";
+        std::string dirA = mkdtemp(tmplA), dirB = mkdtemp(tmplB);
+        for (const std::string &d : {dirA, dirB}) {
+            mkdir((d + "/s0").c_str(), 0755);
+            mkdir((d + "/s1").c_str(), 0755);
+            std::string cmd = "cp " + dir + "/meta.bin " + d + "/";
+            if (system(cmd.c_str()) != 0) exit(2);
+        }
+        DealerMaterial(dirA, qp1, 0, 0, seed, nullptr);
+        DealerMaterial(dirA, qp1, 1, 0, seed, nullptr);
+        DealerMaterial(dirB, qp2, 0, 0, seed, nullptr);
+        DealerMaterial(dirB, qp1, 1, 0, seed, nullptr);
+        PairRun peer, u0, u1;
+        std::atomic<bool> ok0{true}, ok1{true};
+        auto srv = [&](int party, const std::string &qd, Transport *user, Transport *peert,
+                       std::atomic<bool> &ok) {
+            CorpusShares s(party, N, kEmbdim, dir, 4);
+            for (uint32_t qid = 0; qid < 2; qid++) {
+                QueryStats st;
+                if (ServeUserQuery(party, s, ksh[party].data(), qd, qid, 1, *user, *peert, &st) !=
+                    ServeResult::kServed)
+                    ok = false;
+            }
+        };
+        std::thread t0(srv, 0, dirA, u0.t0.get(), peer.t0.get(), std::ref(ok0));
+        std::thread t1(srv, 1, dirB, u1.t0.get(), peer.t1.get(), std::ref(ok1));
+        uint8_t st0 = 0, st1 = 0;
+        // q0: k = 16 to S0, k = 17 to S1.
+        auto pr = SharesOf(honest, rng);
+        u0.t1->Send(kPhUser, BuildReq(16, pr.first).data(), 4 + (size_t)kEmbdim * 8);
+        u1.t1->Send(kPhUser, BuildReq(17, pr.second).data(), 4 + (size_t)kEmbdim * 8);
+        u0.t1->Recv(kPhUser, &st0, 1);
+        u1.t1->Recv(kPhUser, &st1, 1);
+        CHECK(st0 == kReplyReject && st1 == kReplyReject);
+        // q1: consistent k = 16 completes on the same connections.
+        pr = SharesOf(honest, rng);
+        u0.t1->Send(kPhUser, BuildReq(16, pr.first).data(), 4 + (size_t)kEmbdim * 8);
+        u1.t1->Send(kPhUser, BuildReq(16, pr.second).data(), 4 + (size_t)kEmbdim * 8);
+        u0.t1->Recv(kPhUser, &st0, 1);
+        u1.t1->Recv(kPhUser, &st1, 1);
+        CHECK(st0 == kReplyOk && st1 == kReplyOk);
+        std::vector<uint32_t> pos(16);
+        std::vector<uint64_t> pl((size_t)16 * 3);
+        u0.t1->Recv(kPhUser, pos.data(), 64);
+        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        u1.t1->Recv(kPhUser, pos.data(), 64);
+        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        t0.join();
+        t1.join();
+        CHECK(ok0 && ok1);
+        printf(
+            "serve e2e: k mismatch rejected, next query works -> %s\n", ok0 && ok1 ? "ok" : "FAIL");
+        for (const std::string &d : {dirA, dirB}) {
+            std::string cmd = "rm -rf " + d;
+            if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+        }
+    }
+    std::string cmd = "rm -rf " + dir;
+    if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
 }
 
 }  // namespace
@@ -933,9 +1416,14 @@ int main(int argc, char **argv) {
         TestCompositeKeyOrder();
         TestShuffle();
         TestCompact();
+        TestIntervalIdentity();
+        TestDcf64Edges();
         TestProfiles();
         TestSeedDomains();
         TestE2e();
+        TestValidityGate();
+        TestPlaintextAttack();
+        TestServeE2E();
     }
     TestRestartHarness();
     TestTieExhaustive();

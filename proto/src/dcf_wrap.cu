@@ -71,7 +71,8 @@ uint32_t EvalWImpl(int party, const uint8_t *key, uint64_t x) {
     MACRO(54) \
     MACRO(55) \
     MACRO(56) \
-    MACRO(57)
+    MACRO(57) \
+    MACRO(64)
 
 #define KEYBYTES_CASE(B) \
     case B: return DcfW<B>::kCompactKeyBytes;

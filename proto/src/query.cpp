@@ -6,8 +6,16 @@
 // masks in one exchange (slot order equals position order), so each dealer
 // key's rho involves exactly the two provisioned slot masks of its pair.
 // Payload shares stay at their shuffled positions.
+//
+// The validity gate sits at a fixed point: v = ||p||^2 + r opens with the
+// shuffle messages, e (the share sum of the validity indicators) opens
+// with the level-1 slot (z) opening, and both servers decide immediately
+// after it, before any selection work. A rejected query never reaches a
+// selection branch, so its reject time is corpus-independent.
 
 #include <omp.h>
+
+#include <openssl/evp.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +44,7 @@ inline uint64_t DomMask(int in_bits) {
     return in_bits >= 63 ? ~0ull : ((1ull << (in_bits + 1)) - 1);
 }
 inline uint64_t LowMask(int in_bits) {
-    return (1ull << in_bits) - 1;
+    return in_bits >= 64 ? ~0ull : ((1ull << in_bits) - 1);
 }
 
 // Evaluates n comparison gadgets over the (in_bits+1)-bit domain. Entry e
@@ -152,19 +160,21 @@ void P2Bracket(uint32_t kk, uint32_t m, uint32_t n, double z, uint32_t *th, uint
 }  // namespace
 
 void ShuffleSend(Transport &peer, int phase, std::vector<uint64_t> &W, const uint64_t *A,
-    const uint64_t *R, uint32_t N) {
+    const uint64_t *R, uint32_t N, uint64_t trail) {
     const size_t V4 = kElemWords * (size_t)N;
-    std::vector<uint64_t> msg(V4);
+    std::vector<uint64_t> msg(V4 + 1);
     for (size_t i = 0; i < V4; i++) msg[i] = W[i] + A[i];
-    peer.Send(phase, msg.data(), V4 * 8);
+    msg[V4] = trail;
+    peer.Send(phase, msg.data(), (V4 + 1) * 8);
     for (size_t i = 0; i < V4; i++) W[i] = 0 - R[i];
 }
 
 void ShuffleRecv(Transport &peer, int phase, std::vector<uint64_t> &W, const uint64_t *Bv,
-    const uint32_t *pi, uint32_t N) {
+    const uint32_t *pi, uint32_t N, uint64_t *trail) {
     const size_t V4 = kElemWords * (size_t)N;
-    std::vector<uint64_t> msg(V4), out(V4);
-    peer.Recv(phase, msg.data(), V4 * 8);
+    std::vector<uint64_t> msg(V4 + 1), out(V4);
+    peer.Recv(phase, msg.data(), (V4 + 1) * 8);
+    *trail = msg[V4];
 #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < (int64_t)N; i++) {
         uint32_t src = pi[i];
@@ -190,10 +200,77 @@ void EvalPairsForTest(
     EvalPairs(party, in_bits, n, xhat, keys, nullptr, out);
 }
 
+void PublicInputHash(uint32_t qid, uint32_t attempt, uint32_t N, uint32_t k, uint32_t m,
+    uint64_t user_request_bytes, uint8_t out[32]) {
+    uint8_t in[28];
+    memcpy(in + 0, &qid, 4);
+    memcpy(in + 4, &attempt, 4);
+    memcpy(in + 8, &N, 4);
+    memcpy(in + 12, &k, 4);
+    memcpy(in + 16, &m, 4);
+    memcpy(in + 20, &user_request_bytes, 8);
+    unsigned len = 0;
+    if (EVP_Digest(in, sizeof(in), out, &len, EVP_sha256(), nullptr) != 1 || len != 32) {
+        fprintf(stderr, "public-input hash failed\n");
+        exit(1);
+    }
+}
+
+uint32_t ValidityCoordShare(int party, const uint64_t *x, const MaterialFile &mat) {
+    // Keys are interleaved per coordinate as (U_n, L_n), plain 64-bit
+    // indicators with beta = 1; ok_n = y_U - y_L + c_n sums to the arc
+    // indicator 1{L_n <= x_n < U_n} (with and without wrap-around).
+    const size_t kb = DcfKeyBytesW(64);
+    const uint8_t *keys = mat.valid_keys();
+    const uint32_t *c = mat.valid_c();
+    uint32_t sum = 0;
+#pragma omp parallel for schedule(static) reduction(+ : sum)
+    for (int64_t n = 0; n < kEmbdim; n++) {
+        const uint8_t *kU = keys + (size_t)(2 * n) * kb;
+        const uint8_t *kL = keys + (size_t)(2 * n + 1) * kb;
+        uint32_t yU = DcfEvalW(64, party, kU, x[n]);
+        uint32_t yL = DcfEvalW(64, party, kL, x[n]);
+        sum += yU - yL + c[n];
+    }
+    return sum;
+}
+
+uint64_t ValidityNormOpenShare(int party, const uint64_t *x, const MaterialFile &mat) {
+    // ||p||^2 = sum (x_n + a_n)^2 = sum x_n^2 + 2 sum x_n a_n + s_a, with
+    // a = a0 + a1 and s_a = sum a_n^2 shared by the dealer. Party i holds
+    // a_i, s_a_i and r_i; party 0 adds the public sum x_n^2. The shares
+    // open v = ||p||^2 + r.
+    uint64_t acc = 0;
+    const uint64_t *a = mat.a_share;
+#pragma omp parallel for schedule(static) reduction(+ : acc)
+    for (int64_t n = 0; n < kEmbdim; n++) acc += 2 * x[n] * a[n];
+    if (party == 0)
+        for (int n = 0; n < kEmbdim; n++) acc += x[n] * x[n];
+    acc += mat.valid_sa() + mat.valid_r();
+    return acc;
+}
+
+uint32_t ValidityNormArcShare(int party, uint64_t v, const MaterialFile &mat) {
+    // The norm pair is (U = r + T + 1, L = r), the last two keys.
+    const size_t kb = DcfKeyBytesW(64);
+    const uint8_t *kU = mat.valid_keys() + (size_t)(2 * kEmbdim) * kb;
+    const uint8_t *kL = mat.valid_keys() + (size_t)(2 * kEmbdim + 1) * kb;
+    uint32_t yU = DcfEvalW(64, party, kU, v);
+    uint32_t yL = DcfEvalW(64, party, kL, v);
+    return yU - yL + mat.valid_c()[kEmbdim];
+}
+
 QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E, const uint64_t *B,
     const uint64_t *K, const uint64_t *p_share, MaterialFile &mat, Transport &peer, QueryStats *st,
     std::vector<uint32_t> *out_positions, std::vector<uint64_t> *payload_out) {
-    const QueryParams &p = mat.params();
+    // qp (resolved from the request's k) drives the selection; the material
+    // must be of qp's profile class (pools do not depend on k).
+    QueryDebugCheck(mat.params().N == qp.N && qp.k >= mat.class_kmin() && qp.k <= mat.class_kmax(),
+        "material class covers qp");
+    QueryDebugCheck(memcmp(mat.params().lvl_m, qp.lvl_m, sizeof(qp.lvl_m)) == 0 &&
+            memcmp(mat.params().caps, qp.caps, sizeof(qp.caps)) == 0,
+        "material levels match qp");
+    const QueryParams &p = qp;
     const uint32_t N = p.N, m = kEmbdim;
     const int in_bits = p.InBits();
     const uint64_t dom = DomMask(in_bits);
@@ -202,12 +279,28 @@ QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E,
 
     const bool tr = getenv("P2RAG_TRACE") != nullptr;
 
-    // ---- Phase 1: dot product. ----
+    // ---- Phase 1: dot product + public-input agreement. ----
+    // Round 1 opens the masked query x = p - a and carries this server's
+    // hash of the attempt's public inputs, so a user that made the two
+    // servers disagree (on k, say) is caught at the gate below.
     std::vector<uint64_t> qopen(m), v(m), d(N);
-    for (uint32_t t = 0; t < m; t++) qopen[t] = p_share[t] - mat.a_share[t];
-    peer.Exchange(kPhDot, qopen.data(), (size_t)m * 8, v.data(), (size_t)m * 8);
+    uint8_t pubhash[32], peer_pubhash[32];
+    {
+        PublicInputHash(mat.qid(), mat.attempt(), N, p.k, m, kUserRequestBytes, pubhash);
+        std::vector<uint64_t> msg(m + 4), rmsg(m + 4);
+        for (uint32_t t = 0; t < m; t++) msg[t] = p_share[t] - mat.a_share[t];
+        memcpy(msg.data() + m, pubhash, 32);
+        peer.Exchange(kPhDot, msg.data(), (m + 4) * 8, rmsg.data(), (m + 4) * 8);
+        memcpy(peer_pubhash, rmsg.data() + m, 32);
+        for (uint32_t t = 0; t < m; t++) qopen[t] = msg[t] + rmsg[t];
+    }
+    const bool pub_mismatch = memcmp(pubhash, peer_pubhash, 32) != 0;
     st->rounds[kPhDot]++;
-    for (uint32_t t = 0; t < m; t++) qopen[t] += v[t];  // qopen = the opened masked query
+    // qopen is now the opened masked query; x = p - a.
+    // Validity shares of the coordinates, and this party's share of the
+    // norm opening (both computed from x and the validity section).
+    const uint32_t ecoord = ValidityCoordShare(party, qopen.data(), mat);
+    const uint64_t vshare = ValidityNormOpenShare(party, qopen.data(), mat);
     if (party == 0)
         for (uint32_t t = 0; t < m; t++) v[t] = mat.a_share[t] + qopen[t];
     {
@@ -243,18 +336,22 @@ QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E,
     }
 
     // ---- Phase 2: secret shuffle (two directional steps). ----
+    // Each step's message carries the sender's share of the norm opening
+    // v = ||p||^2 + r, so both servers hold v after step B without an
+    // extra round.
+    uint64_t vpeer = 0;
     int64_t ts = NowNs();
     {
         const size_t V4 = kElemWords * (size_t)N;
         const uint64_t *shuf = mat.shuf;
         const uint32_t *pi = mat.shuf_pi;
-        // Step A: pi_0 known to S0; S1 sends m = x1 + A1.
-        if (party == 1) ShuffleSend(peer, kPhShuffle, W, shuf, shuf + V4, N);
-        else ShuffleRecv(peer, kPhShuffle, W, shuf, pi, N);
+        // Step A: pi_0 known to S0; S1 sends m = x1 + A1 (and its v share).
+        if (party == 1) ShuffleSend(peer, kPhShuffle, W, shuf, shuf + V4, N, vshare);
+        else ShuffleRecv(peer, kPhShuffle, W, shuf, pi, N, &vpeer);
         st->rounds[kPhShuffle]++;
-        // Step B: pi_1 known to S1; S0 sends m = y0 + A2.
-        if (party == 0) ShuffleSend(peer, kPhShuffle, W, shuf + V4, shuf + 2 * V4, N);
-        else ShuffleRecv(peer, kPhShuffle, W, shuf + 2 * V4, pi, N);
+        // Step B: pi_1 known to S1; S0 sends m = y0 + A2 (and its v share).
+        if (party == 0) ShuffleSend(peer, kPhShuffle, W, shuf + V4, shuf + 2 * V4, N, vshare);
+        else ShuffleRecv(peer, kPhShuffle, W, shuf + 2 * V4, pi, N, &vpeer);
         st->rounds[kPhShuffle]++;
     }
     st->shuffle_wall_ns = NowNs() - ts;
@@ -264,6 +361,37 @@ QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E,
     // Raw composite-key shares by shuffled position (never modified again).
     const uint64_t *raw = W.data();
     auto raw_at = [&](uint32_t pos) { return raw[(size_t)pos * kElemWords]; };
+
+    // ---- Level-1 slot (z) opening, carrying the validity verdict. ----
+    // The e share rides on the z opening (the next bidirectional message),
+    // and both servers decide immediately after it: the query is valid iff
+    // e = m + 1 and the public-input hashes agree. This is a fixed point
+    // of the protocol - no selection branch has run, none of the work
+    // above depends on the corpus, and a rejected query never reaches the
+    // selection. Adds no rounds.
+    std::vector<uint64_t> zc(N);
+    {
+        const uint64_t v_open = vshare + vpeer;  // v = ||p||^2 + r
+        const uint32_t e_share = ecoord + ValidityNormArcShare(party, v_open, mat);
+        std::vector<uint64_t> zsh(N + 1), zop(N + 1);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < (int64_t)N; i++) zsh[i] = (raw_at(i) + mat.pos_masks[i]) & dom;
+        zsh[N] = e_share;
+        peer.Exchange(kPhLevel1, zsh.data(), (size_t)(N + 1) * 8, zop.data(), (size_t)(N + 1) * 8);
+        st->rounds[kPhLevel1]++;
+        mat.ConsumeMasks(N);
+        for (int64_t i = 0; i < (int64_t)N; i++) zc[i] = (zsh[i] + zop[i]) & dom;
+        const uint32_t e_open = e_share + (uint32_t)zop[N];
+        mat.ConsumeValidity();
+        st->evals += (size_t)2 * (kEmbdim + 1);
+        if (pub_mismatch || e_open != m + 1) {
+            st->rejected++;
+            st->e2e_ns = NowNs() - t0;
+            fprintf(stderr, "[srv%d] query rejected (%s) e=%u want=%u\n", party,
+                e_open != m + 1 ? "invalid query vector" : "public inputs disagree", e_open, m + 1);
+            return QueryStatus::kReject;
+        }
+    }
 
     std::vector<uint32_t> out_sel;
     std::vector<uint32_t> C;  // candidate set, slot order = position order
@@ -316,22 +444,19 @@ QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E,
             st->skip_final++;
             break;
         }
-        // Slot values: level 1 opens z over the position masks; later levels
-        // compact C into fresh slots (position order) and open.
-        std::vector<uint64_t> zc(n);
+        // Slot values: level 1 uses the z values opened before the gate;
+        // later levels compact C into fresh slots (position order) and
+        // open.
+        std::vector<uint64_t> zcur;
         if (lvl == 0) {
-            std::vector<uint64_t> zsh(N), zop(N);
-#pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < (int64_t)N; i++) zsh[i] = (raw_at(i) + mat.pos_masks[i]) & dom;
-            OpenU64(peer, phase, zsh.data(), zop.data(), N);
-            st->rounds[phase]++;
-            mat.ConsumeMasks(N);
-            zc.assign(zop.begin(), zop.end());
+            zcur = std::move(zc);
         } else {
-            CompactOpen(peer, phase, raw, C.data(), mat.l_cm[lvl], n, in_bits, zc.data());
+            zcur.resize(n);
+            CompactOpen(peer, phase, raw, C.data(), mat.l_cm[lvl], n, in_bits, zcur.data());
             st->rounds[phase]++;
             mat.ConsumeMasks(n);
         }
+        const uint64_t *zc = zcur.data();
 
         // Sample all-pairs over the first lm slots.
         const size_t npairs = (size_t)lm * (lm - 1) / 2;
@@ -642,6 +767,92 @@ QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E,
     return finish_ok();
 }
 
+ServeResult ServeUserQuery(int party, const CorpusShares &corpus, const uint64_t *K,
+    const std::string &qdir, uint32_t qid, uint32_t attempts, Transport &user, Transport &peer,
+    QueryStats *st_out) {
+    const uint32_t N = corpus.N();
+    // One request per query; p is kept for every attempt of this query.
+    uint8_t req[kUserRequestBytes];
+    user.Recv(kPhUser, req, sizeof(req));
+    uint32_t k = 0;
+    memcpy(&k, req, 4);
+    std::vector<uint64_t> p_share(kEmbdim);
+    memcpy(p_share.data(), req + 4, (size_t)kEmbdim * 8);
+
+    // Public checks before anything else: k must be in the table for this
+    // N, and the pre-generated material must be of k's class. A violation
+    // cannot be answered at the protocol's fixed point (the two servers
+    // would run different message shapes), so it ends the session after a
+    // reject reply.
+    const SelProfileEntry *e = FindProfile(N, k);
+    if (e == nullptr) {
+        fprintf(stderr, "[srv%d] request with unsupported k=%u: rejecting and ending session\n",
+            party, k);
+        uint8_t st1 = kReplyReject;
+        user.Send(kPhUser, &st1, 1);
+        return ServeResult::kFatal;
+    }
+    QueryParams qp = QueryParams::FromProfile(N, k);
+    QueryStats st;
+    st.k = k;
+    std::vector<uint32_t> positions;
+    std::vector<uint64_t> payload;
+    QueryStatus rc = QueryStatus::kError;
+    uint32_t att = 0;
+    for (; att < attempts; att++) {
+        MaterialFile mat;
+        char mpath[512];
+        snprintf(mpath, sizeof(mpath), "%s/s%d/q%ua%u.bin", qdir.c_str(), party, qid, att);
+        if (!mat.LoadFile(mpath)) {
+            fprintf(stderr, "cannot load %s\n", mpath);
+            return ServeResult::kFatal;
+        }
+        if (mat.params().N != N || k < mat.class_kmin() || k > mat.class_kmax() ||
+            memcmp(mat.params().lvl_m, qp.lvl_m, sizeof(qp.lvl_m)) != 0 ||
+            memcmp(mat.params().caps, qp.caps, sizeof(qp.caps)) != 0) {
+            fprintf(stderr,
+                "[srv%d] material class mismatch for k=%u: rejecting and ending session\n", party,
+                k);
+            uint8_t st1 = kReplyReject;
+            user.Send(kPhUser, &st1, 1);
+            return ServeResult::kFatal;
+        }
+        st.provisioned_bytes += mat.provisioned_bytes();
+        rc = RunQueryAttempt(party, qp, corpus.E_ptr(), corpus.B_ptr(), K, p_share.data(), mat,
+            peer, &st, &positions, &payload);
+        st.used_bytes += mat.used_bytes();
+        if (rc != QueryStatus::kRestart) break;
+    }
+    if (st_out) *st_out = st;
+    if (rc == QueryStatus::kRestart) {
+        // Restart-exhausted: no reply, distinct exit code so the driver
+        // regenerates fresh material and retries the query.
+        fprintf(stderr, "query %u restart-exhausted after %u attempts\n", qid, att);
+        return ServeResult::kRestartExhausted;
+    }
+    if (rc == QueryStatus::kReject) {
+        // The attempt stopped at the fixed point; the connection is in
+        // sync and the next query can be served.
+        uint8_t st1 = kReplyReject;
+        user.Send(kPhUser, &st1, 1);
+        fprintf(stderr, "[srv%d] q%u rejected at the gate\n", party, qid);
+        return ServeResult::kServed;
+    }
+    if (rc != QueryStatus::kComplete) {
+        fprintf(stderr, "query %u failed after %u attempts\n", qid, att);
+        return ServeResult::kFatal;
+    }
+    st.restarts = (int)att;
+    fprintf(stderr, "[srv%d] q%u done: e2e=%.1fms\n", party, qid, (double)st.e2e_ns / 1e6);
+    // Output round (outside the server-side timing).
+    uint8_t st0 = kReplyOk;
+    user.Send(kPhUser, &st0, 1);
+    user.Send(kPhUser, positions.data(), (size_t)k * 4);
+    user.Send(kPhUser, payload.data(), (size_t)k * 3 * 8);
+    if (st_out) *st_out = st;
+    return ServeResult::kServed;
+}
+
 std::string StatsToJson(
     const QueryStats &st, int party, uint32_t query_idx, const QueryParams &qp) {
     JsonLine j;
@@ -668,6 +879,7 @@ std::string StatsToJson(
     j.Add("level3_wait_ns", st.level_wait_ns[2]);
     j.Add("final_wait_ns", st.final_wait_ns);
     j.Add("restarts", (int64_t)st.restarts);
+    j.Add("rejected", (int64_t)st.rejected);
     j.Add("evals", (int64_t)st.evals);
     j.Add("rounds_total",
         (int64_t)(st.rounds[kPhDot] + st.rounds[kPhShuffle] + st.rounds[kPhLevel1] +

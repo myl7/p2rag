@@ -72,6 +72,7 @@ MaterialCounts MaterialCounts::For(const QueryParams &p) {
         c.n_cand_keys[l] = (size_t)((in - m) * CandStride(p.lvl_type[l], m));
     }
     c.n_final_keys = (size_t)p.F() * (p.F() - 1) / 2;
+    c.n_valid_keys = (size_t)2 * (kEmbdim + 1);
     return c;
 }
 
@@ -100,6 +101,14 @@ MaterialLayout MaterialLayoutFor(const QueryParams &p, int party) {
     off += Align8((size_t)p.F() * 8);
     l.off_f_keys = off;
     off += c.n_final_keys * ke;
+    l.off_valid_keys = off;
+    off += c.n_valid_keys * DcfKeyBytesW(64);
+    l.off_valid_c = off;
+    off += Align8((size_t)(kEmbdim + 1) * 4);
+    l.off_valid_sa = off;
+    off += 8;
+    l.off_valid_r = off;
+    off += 8;
     l.total = off;
     (void)party;
     return l;
@@ -125,7 +134,13 @@ bool MaterialFile::LoadFile(const std::string &path) {
         return false;
     }
     p_.N = h.N;
-    p_.k = h.k;
+    // k is the class-representative k of the generation; pools and layout
+    // do not depend on it.
+    p_.k = h.kmin;
+    kmin_ = h.kmin;
+    kmax_ = h.kmax;
+    qid_ = h.qid;
+    attempt_ = h.attempt;
     for (int l = 0; l < 3; l++) {
         p_.lvl_type[l] = (int)h.lvl_type[l];
         p_.lvl_m[l] = h.lvl_m[l];
@@ -134,6 +149,7 @@ bool MaterialFile::LoadFile(const std::string &path) {
     p_.eps = h.eps;
     p_.z = h.z;
     lay_ = MaterialLayoutFor(p_, (int)h.party);
+    c_ = MaterialCounts::For(p_);
     map_len_ = lay_.total;
     if ((size_t)sb.st_size < map_len_) {
         fprintf(stderr, "query material truncated: %s\n", path.c_str());

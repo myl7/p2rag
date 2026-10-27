@@ -111,20 +111,20 @@ def main():
             cmd0 = (f"numactl --physcpubind=0-17 --membind=0 "
                     f"{ADIR}/build/proto/p2rag_server --party 0 "
                     f"--setup-dir {SETUP}/N{N}_crossA "
-                    f"--qdir {SETUP}/N{N}_crossA --N {N} --k {k} "
+                    f"--qdir {SETUP}/N{N}_crossA --N {N} "
                     f"--queries {args.queries} --peer-port {port_peer} "
                     f"--user-port {port_u0} --threads 16 "
                     f"--out /tmp/{tag}_s0.jsonl")
             cmd1 = (f"numactl --physcpubind=0-15 --membind=0 "
                     f"{BDIR}/build/proto/p2rag_server --party 1 "
                     f"--setup-dir {SETUP}/N{N}_crossB "
-                    f"--qdir {SETUP}/N{N}_crossB --N {N} --k {k} "
+                    f"--qdir {SETUP}/N{N}_crossB --N {N} "
                     f"--queries {args.queries} --peer-host {a_ip} "
                     f"--peer-port {port_peer} --user-port {port_u1} "
                     f"--threads 16 --out /tmp/{tag}_s1.jsonl")
             cmdu = (f"{ADIR}/build/proto/p2rag_user --port0 {port_u0} "
                     f"--host1 {b_ip} --port1 {port_u1} "
-                    f"--queries {args.queries} --N {N} --k {k} "
+                    f"--queries {args.queries} --N {N} "
                     f"--x-file {SETUP}/N{N}_crossA/X.bin "
                     f"--out /tmp/{tag}_user.jsonl")
 

@@ -2,7 +2,10 @@
 //
 // Startup: mmap E/B from the setup dir, connect the peer channel (S1
 // connects to S0's listening peer port), pretouch, print READY, then accept
-// the user connection and serve --queries queries.
+// the user connection and serve --queries queries. Each query's request
+// carries k and the query-vector shares; the selection profile is resolved
+// from the request's k and cross-checked against the pre-generated
+// material's class.
 
 #include <unistd.h>
 
@@ -15,7 +18,6 @@
 
 #include "common.h"
 #include "dealer.h"
-#include "material.h"
 #include "query.h"
 #include "transport.h"
 
@@ -26,7 +28,6 @@ int main(int argc, char **argv) {
     std::string setup_dir = ArgStr(argc, argv, "--setup-dir", "");
     std::string qdir = ArgStr(argc, argv, "--qdir", setup_dir);
     uint32_t N = (uint32_t)ArgInt(argc, argv, "--N", 0);
-    uint32_t k = (uint32_t)ArgInt(argc, argv, "--k", 0);
     uint32_t qstart = (uint32_t)ArgInt(argc, argv, "--qid-start", 0);
     uint32_t nq = (uint32_t)ArgInt(argc, argv, "--queries", 1);
     int peer_port = (int)ArgInt(argc, argv, "--peer-port", 0);
@@ -37,13 +38,15 @@ int main(int argc, char **argv) {
     int threads = (int)ArgInt(argc, argv, "--threads", 1);
     uint32_t attempts = (uint32_t)ArgInt(argc, argv, "--attempts", 2);
     std::string out = ArgStr(argc, argv, "--out", "");
-    if (party < 0 || setup_dir.empty() || N == 0 || k == 0 || peer_port == 0 || user_port == 0) {
+    if (party < 0 || setup_dir.empty() || N == 0 || peer_port == 0 || user_port == 0) {
         fprintf(stderr,
-            "p2rag_server --party 0|1 --setup-dir D [--qdir D] --N --k "
-            "[--qid-start S] [--queries Q] [--attempts A]\n"
+            "p2rag_server --party 0|1 --setup-dir D [--qdir D] --N [--qid-start S] "
+            "[--queries Q] [--attempts A]\n"
             "  S0: --peer-port P   S1: --peer-host H --peer-port P\n"
             "  --user-port P --delay-ns N --bw-bytes-per-s B --threads T\n"
-            "  --out stats.jsonl\n");
+            "  --out stats.jsonl\n"
+            "k comes from the user's request; supported k is the profile\n"
+            "table's range for N\n");
         return 1;
     }
 
@@ -100,57 +103,15 @@ int main(int argc, char **argv) {
         }
         memcpy(K.data(), kd.data(), kd.size());
     }
-    std::vector<uint64_t> p_share(kEmbdim);
     for (uint32_t q = 0; q < nq; q++) {
-        user.Recv(kPhUser, p_share.data(), (size_t)kEmbdim * 8);
-        // The selection profile is a fixed public constant: the server
-        // cross-checks its own table lookup (a missing profile fails loudly
-        // here) against the material the dealer provisioned.
-        QueryParams qp = QueryParams::FromProfile(N, k);
         QueryStats st;
-        std::vector<uint32_t> positions;
-        std::vector<uint64_t> payload;
-        QueryStatus rc = QueryStatus::kError;
-        uint32_t att = 0;
-        for (; att < attempts; att++) {
-            MaterialFile mat;
-            char mpath[512];
-            snprintf(
-                mpath, sizeof(mpath), "%s/s%d/q%ua%u.bin", qdir.c_str(), party, qstart + q, att);
-            if (!mat.LoadFile(mpath)) {
-                fprintf(stderr, "cannot load %s\n", mpath);
-                return 1;
-            }
-            if (mat.params().N != N || mat.params().k != k ||
-                memcmp(mat.params().lvl_m, qp.lvl_m, sizeof(qp.lvl_m)) != 0 ||
-                memcmp(mat.params().caps, qp.caps, sizeof(qp.caps)) != 0) {
-                fprintf(stderr,
-                    "query material params mismatch (dealer/server profile "
-                    "tables disagree)\n");
-                return 1;
-            }
-            st.provisioned_bytes += mat.provisioned_bytes();
-            rc = RunQueryAttempt(party, qp, srv.E_ptr(), srv.B_ptr(), K.data(), p_share.data(), mat,
-                peer, &st, &positions, &payload);
-            st.used_bytes += mat.used_bytes();
-            if (rc != QueryStatus::kRestart) break;
-        }
-        if (rc == QueryStatus::kRestart) {
-            // Restart-exhausted: distinct exit code so the driver regenerates
-            // fresh material and retries the query.
-            fprintf(stderr, "query %u restart-exhausted after %u attempts\n", q, att);
-            return 3;
-        }
-        if (rc != QueryStatus::kComplete) {
-            fprintf(stderr, "query %u failed after %u attempts\n", q, att);
-            return 1;
-        }
-        fprintf(stderr, "[srv%d] q%u done: e2e=%.1fms\n", party, q, (double)st.e2e_ns / 1e6);
-        st.restarts = (int)att;
-        // Output round (outside the server-side timing).
-        user.Send(kPhUser, positions.data(), (size_t)k * 4);
-        user.Send(kPhUser, payload.data(), (size_t)k * 3 * 8);
-        if (statsf != nullptr) fprintf(statsf, "%s\n", StatsToJson(st, party, q, qp).c_str());
+        ServeResult rc =
+            ServeUserQuery(party, srv, K.data(), qdir, qstart + q, attempts, user, peer, &st);
+        if (rc == ServeResult::kRestartExhausted) return 3;
+        if (rc == ServeResult::kFatal) return 1;
+        if (statsf != nullptr && st.k != 0)
+            fprintf(statsf, "%s\n",
+                StatsToJson(st, party, q, QueryParams::FromProfile(N, st.k)).c_str());
     }
     if (statsf != nullptr) fclose(statsf);
     return 0;
