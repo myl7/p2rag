@@ -404,13 +404,22 @@ QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E,
             return QueryStatus::kError;
         }
         *out_positions = std::move(out_sel);
+        // Rows go out in ascending shuffled-position order (identical on
+        // both servers, so the user can pair the shares row by row; the
+        // positions themselves are not released). Each row is the full
+        // element: [w share, index share, K share]. The ideal
+        // functionality returns the ordered list of (index, document,
+        // score) for the top k; the servers instead release one unordered
+        // row per selected document plus the composite key w, and the user
+        // orders the rows by w (descending score; w carries the index
+        // tie-break, and all w are distinct). Ordering inside the servers
+        // would cost k(k-1)/2 further comparisons.
+        std::sort(out_positions->begin(), out_positions->end());
         payload_out->clear();
-        payload_out->reserve((size_t)p.k * 3);
-        for (uint32_t pos : *out_positions) {
-            payload_out->push_back(W[(size_t)pos * kElemWords + 1]);
-            payload_out->push_back(W[(size_t)pos * kElemWords + 2]);
-            payload_out->push_back(W[(size_t)pos * kElemWords + 3]);
-        }
+        payload_out->reserve((size_t)p.k * kElemWords);
+        for (uint32_t pos : *out_positions)
+            for (size_t w = 0; w < kElemWords; w++)
+                payload_out->push_back(W[(size_t)pos * kElemWords + w]);
         for (int ph = 0; ph < kNumPhases; ph++) st->ph[ph] = peer.Get(ph);
         return QueryStatus::kComplete;
     };
@@ -844,11 +853,12 @@ ServeResult ServeUserQuery(int party, const CorpusShares &corpus, const uint64_t
     }
     st.restarts = (int)att;
     fprintf(stderr, "[srv%d] q%u done: e2e=%.1fms\n", party, qid, (double)st.e2e_ns / 1e6);
-    // Output round (outside the server-side timing).
+    // Output round (outside the server-side timing): status byte, then the
+    // k payload rows in ascending shuffled-position order (positions are
+    // not sent).
     uint8_t st0 = kReplyOk;
     user.Send(kPhUser, &st0, 1);
-    user.Send(kPhUser, positions.data(), (size_t)k * 4);
-    user.Send(kPhUser, payload.data(), (size_t)k * 3 * 8);
+    user.Send(kPhUser, payload.data(), (size_t)k * 4 * 8);
     if (st_out) *st_out = st;
     return ServeResult::kServed;
 }

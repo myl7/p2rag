@@ -1,4 +1,5 @@
-// Dealer binary: corpus setup and per-query material generation.
+// Dealer binary: corpus setup, data-owner import, and per-query material
+// generation.
 
 #include <sys/stat.h>
 
@@ -21,9 +22,16 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
             "usage: p2rag_dealer setup --dir D --N N [--m 1024] [--ties 1] "
-            "[--seed hex32|auto]\n"
+            "[--L 512] [--seed hex32|auto]\n"
+            "       p2rag_dealer import --dir D --emb F --docs F --L bytes "
+            "[--truncate] [--seed hex32|auto]\n"
             "       p2rag_dealer material --dir D --N N --k K [--queries Q] "
-            "[--attempts A] [--qid-start S] [--seed hex32|auto]\n");
+            "[--attempts A] [--qid-start S] [--seed hex32|auto]\n"
+            "import reads float32 embeddings (.npy or raw P2RF) and JSONL "
+            "documents,\npermutes the corpus, quantizes, and writes the "
+            "shares, keys, ciphertext store\nand owner_map.jsonl. "
+            "Re-encrypting a document after an update must draw a new K_j "
+            "(the\nnonce is public and fixed per index).\n");
         return 1;
     }
     uint8_t seed[16];
@@ -33,14 +41,34 @@ int main(int argc, char **argv) {
         uint32_t N = (uint32_t)ArgInt(argc, argv, "--N", 0);
         uint32_t m = (uint32_t)ArgInt(argc, argv, "--m", kEmbdim);
         bool ties = ArgInt(argc, argv, "--ties", 0) != 0;
+        uint32_t L = (uint32_t)ArgInt(argc, argv, "--L", 512);
         if (dir.empty() || N == 0) {
             fprintf(stderr, "setup needs --dir and --N\n");
             return 1;
         }
         mkdir(dir.c_str(), 0755);
         for (const char *sub : {"/s0", "/s1"}) mkdir((dir + sub).c_str(), 0755);
-        DealerSetup(dir, N, m, ties ? 1 : 0, seed);
-        printf("setup done N=%u m=%u ties=%d seed=", N, m, ties ? 1 : 0);
+        DealerSetup(dir, N, m, ties ? 1 : 0, L, seed);
+        printf("setup done N=%u m=%u ties=%d L=%u seed=", N, m, ties ? 1 : 0, L);
+        Hex16(seed);
+        printf("\n");
+    } else if (strcmp(argv[1], "import") == 0) {
+        std::string dir = ArgStr(argc, argv, "--dir", "");
+        std::string emb = ArgStr(argc, argv, "--emb", "");
+        std::string docs = ArgStr(argc, argv, "--docs", "");
+        uint32_t L = (uint32_t)ArgInt(argc, argv, "--L", 0);
+        bool truncate = ArgFlag(argc, argv, "--truncate");
+        if (dir.empty() || emb.empty() || docs.empty() || L == 0) {
+            fprintf(stderr, "import needs --dir --emb --docs --L\n");
+            return 1;
+        }
+        mkdir(dir.c_str(), 0755);
+        for (const char *sub : {"/s0", "/s1"}) mkdir((dir + sub).c_str(), 0755);
+        size_t truncated = 0;
+        int64_t t0 = NowNs();
+        DealerImport(dir, emb, docs, L, truncate, seed, &truncated);
+        printf("import done L=%u truncated=%zu in %.1fs seed=", L, truncated,
+            (double)(NowNs() - t0) / 1e9);
         Hex16(seed);
         printf("\n");
     } else if (strcmp(argv[1], "material") == 0) {

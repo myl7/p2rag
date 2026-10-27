@@ -192,7 +192,7 @@ void TestGadget() {
 
 // Composite-key distinctness: equal scores must order by index. Directly:
 // w = u*2^b + j with equal u and j1 < j2 gives w1 < w2, so the gadget
-// returns "first ranks above" exactly when first has the smaller index.
+// returns "first ranks above" exactly when first has the larger index.
 void TestCompositeKeyOrder() {
     std::mt19937_64 rng(919293);
     int fails = 0;
@@ -206,7 +206,7 @@ void TestCompositeKeyOrder() {
         uint64_t w1 = u * (1ull << b) + j1, w2 = u * (1ull << b) + j2;
         uint64_t smaller = j1 < j2 ? w1 : w2, bigger = j1 < j2 ? w2 : w1;
         // c = 1{first ranks above second}: the smaller key loses, the bigger
-        // (smaller index) wins, deterministically despite the score tie.
+        // (larger index) wins, deterministically despite the score tie.
         uint32_t c_lo = RunGadget(in_bits, 0, smaller, 0, bigger, rng() & dom, rng);
         uint32_t c_hi = RunGadget(in_bits, 0, bigger, 0, smaller, rng() & dom, rng);
         if (c_lo != 0 || c_hi != 1) fails++;
@@ -428,7 +428,8 @@ struct E2eCtx {
 
 bool RunE2e(const E2eCtx &ctx, uint32_t N, uint32_t k,
     const std::vector<QueryParams> &attempt_params, uint32_t qid, const uint8_t pseed[16],
-    int *restarts_out, int *fail_kind = nullptr, QueryStats *st_out = nullptr) {
+    int *restarts_out, int *fail_kind = nullptr, QueryStats *st_out = nullptr,
+    std::vector<uint64_t> *payload0_out = nullptr, std::vector<uint64_t> *payload1_out = nullptr) {
     if (fail_kind) *fail_kind = 0;
     uint8_t dseed[16];
     PrfStream(pseed).Bytes((uint64_t)qid * 16 + 65536, 16, dseed);
@@ -506,12 +507,20 @@ bool RunE2e(const E2eCtx &ctx, uint32_t N, uint32_t k,
         printf("e2e: parties disagree on Out\n");
         return false;
     }
-    if (payload[0].size() != (size_t)k * 3) return false;
+    if (payload0_out) *payload0_out = payload[0];
+    if (payload1_out) *payload1_out = payload[1];
+    if (payload[0].size() != (size_t)k * 4) return false;
+    // Rows arrive in ascending shuffled-position order on both servers.
+    for (size_t i = 1; i < positions[0].size(); i++)
+        if (positions[0][i - 1] >= positions[0][i]) {
+            printf("e2e: payload rows not in ascending position order\n");
+            return false;
+        }
     // Dummies / duplicates never selected: exactly k distinct indices.
     std::vector<uint8_t> got(N, 0);
     bool idx_ok = true;
     for (uint32_t i = 0; i < k; i++) {
-        uint64_t idx = payload[0][i * 3] + payload[1][i * 3];
+        uint64_t idx = payload[0][i * 4 + 1] + payload[1][i * 4 + 1];
         if (idx >= N || got[idx]) idx_ok = false;
         else got[idx] = 1;
     }
@@ -524,9 +533,35 @@ bool RunE2e(const E2eCtx &ctx, uint32_t N, uint32_t k,
     std::vector<uint8_t> want = PlainTopK(X2, p.data(), N, kEmbdim, k);
     int bad = 0;
     for (uint32_t j = 0; j < N; j++) bad += got[j] != want[j];
+    if (bad) {
+        munmap((void *)X2, (size_t)N * kEmbdim * 8);
+        printf("e2e: exact composite-key top-k violated (%d docs)\n", bad);
+        if (fail_kind) *fail_kind = 1;
+        return false;
+    }
+    // Every released composite key w must equal the plaintext reference key
+    // of its index, and the user-side order (w descending) must match.
+    {
+        const uint64_t wmask = (1ull << (kScoreBits + CeilLog2(N) + 1)) - 1;
+        const int b = CeilLog2(N);
+        std::vector<std::pair<uint64_t, uint32_t>> rows(k);
+        for (uint32_t i = 0; i < k; i++) {
+            uint32_t j = (uint32_t)(payload[0][i * 4 + 1] + payload[1][i * 4 + 1]);
+            const uint64_t *xr = X2 + (size_t)j * kEmbdim;
+            int64_t d = 0;
+            for (uint32_t t = 0; t < kEmbdim; t++) d += (int64_t)(xr[t] * p[t]);
+            uint64_t wref = ((uint64_t)(d + (int64_t)kScoreOffset) << b) | (uint64_t)j;
+            rows[i] = {(payload[0][i * 4] + payload[1][i * 4]) & wmask, j};
+            if (rows[i].first != wref) bad++;
+        }
+        std::sort(rows.begin(), rows.end(), std::greater<>());
+        if (bad == 0)
+            for (uint32_t i = 1; i < k; i++)
+                if (rows[i - 1].first <= rows[i].first) bad++;
+    }
     munmap((void *)X2, (size_t)N * kEmbdim * 8);
     if (bad) {
-        printf("e2e: exact composite-key top-k violated (%d docs)\n", bad);
+        printf("e2e: released composite keys wrong or unordered (%d)\n", bad);
         if (fail_kind) *fail_kind = 1;
         return false;
     }
@@ -538,7 +573,7 @@ void TestSeedDomains() {
     char tmpl[] = "/dev/shm/p2rag-impl-test-XXXXXX";
     std::string dir = mkdtemp(tmpl);
     uint8_t seed[16] = {9, 9, 9, 9};
-    DealerSetup(dir, 512, kEmbdim, 0, seed);
+    DealerSetup(dir, 512, kEmbdim, 0, 512, seed);
     QueryParams qp = QueryParams::FromProfile(512, 16);
     auto gen = [&](uint32_t qid, uint32_t att) {
         DealerMaterial(dir, qp, qid, att, seed, nullptr);
@@ -581,7 +616,7 @@ void TestE2e() {
     ctx.setup_dir = g_tmpdir;
     uint8_t seed[16] = {7, 7, 7, 7};
     const uint32_t N = 512;
-    DealerSetup(ctx.setup_dir, N, kEmbdim, 0, seed);
+    DealerSetup(ctx.setup_dir, N, kEmbdim, 0, 512, seed);
     ctx.meta = LoadSetupMeta(ctx.setup_dir);
     EnsureDcfInit(ctx.meta);
     uint8_t qseed[16];
@@ -662,7 +697,7 @@ void TestE2e() {
             } else {
                 char tmpl2[] = "/dev/shm/p2rag-impl-test-XXXXXX";
                 std::string bdir = mkdtemp(tmpl2);
-                DealerSetup(bdir, NB, kEmbdim, 0, seed);
+                DealerSetup(bdir, NB, kEmbdim, 0, 512, seed);
                 bctx.setup_dir = bdir;
                 bctx.meta = LoadSetupMeta(bdir);
                 EnsureDcfInit(bctx.meta);
@@ -806,7 +841,7 @@ void TestValidityGate() {
     std::string dir = mkdtemp(tmpl);
     uint8_t seed[16] = {11, 11, 11, 11};
     const uint32_t N = 512;
-    DealerSetup(dir, N, kEmbdim, 0, seed);
+    DealerSetup(dir, N, kEmbdim, 0, 512, seed);
     E2eCtx ctx;
     ctx.setup_dir = dir;
     ctx.meta = LoadSetupMeta(dir);
@@ -952,7 +987,7 @@ void TestServeE2E() {
     std::string dir = mkdtemp(tmpl);
     uint8_t seed[16] = {13, 13, 13, 13};
     const uint32_t N = 1024;
-    DealerSetup(dir, N, kEmbdim, 0, seed);
+    DealerSetup(dir, N, kEmbdim, 0, 512, seed);
     E2eCtx ctx;
     ctx.setup_dir = dir;
     ctx.meta = LoadSetupMeta(dir);
@@ -1010,12 +1045,9 @@ void TestServeE2E() {
         u0.t1->Recv(kPhUser, &st0, 1);
         u1.t1->Recv(kPhUser, &st1, 1);
         CHECK(st0 == kReplyOk && st1 == kReplyOk);
-        std::vector<uint32_t> pos(16);
-        std::vector<uint64_t> pl((size_t)16 * 3);
-        u0.t1->Recv(kPhUser, pos.data(), 64);
-        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
-        u1.t1->Recv(kPhUser, pos.data(), 64);
-        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        std::vector<uint64_t> pl((size_t)16 * 4);
+        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 4 * 8);
+        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 4 * 8);
         // q1: attack vector -> both reject.
         pr = SharesOf(attack, rng);
         u0.t1->Send(kPhUser, BuildReq(16, pr.first).data(), 4 + (size_t)kEmbdim * 8);
@@ -1030,10 +1062,8 @@ void TestServeE2E() {
         u0.t1->Recv(kPhUser, &st0, 1);
         u1.t1->Recv(kPhUser, &st1, 1);
         CHECK(st0 == kReplyOk && st1 == kReplyOk);
-        u0.t1->Recv(kPhUser, pos.data(), 64);
-        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
-        u1.t1->Recv(kPhUser, pos.data(), 64);
-        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 4 * 8);
+        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 4 * 8);
         t0.join();
         t1.join();
         CHECK(ok0 && ok1);
@@ -1088,12 +1118,9 @@ void TestServeE2E() {
         u0.t1->Recv(kPhUser, &st0, 1);
         u1.t1->Recv(kPhUser, &st1, 1);
         CHECK(st0 == kReplyOk && st1 == kReplyOk);
-        std::vector<uint32_t> pos(16);
-        std::vector<uint64_t> pl((size_t)16 * 3);
-        u0.t1->Recv(kPhUser, pos.data(), 64);
-        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
-        u1.t1->Recv(kPhUser, pos.data(), 64);
-        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 3 * 8);
+        std::vector<uint64_t> pl((size_t)16 * 4);
+        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 4 * 8);
+        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 4 * 8);
         t0.join();
         t1.join();
         CHECK(ok0 && ok1);
@@ -1105,6 +1132,226 @@ void TestServeE2E() {
         }
     }
     std::string cmd = "rm -rf " + dir;
+    if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+}
+
+// ---- Owner import and key-release tests. ----
+
+// Reconstructs (w, j, K_j) rows from the two payloads.
+struct ReleasedRow {
+    uint64_t w, k_lo, k_hi;
+    uint32_t j;
+};
+std::vector<ReleasedRow> ReleasedRows(
+    const std::vector<uint64_t> &pl0, const std::vector<uint64_t> &pl1, uint32_t k, uint32_t N) {
+    const uint64_t wmask = (1ull << (kScoreBits + CeilLog2(N) + 1)) - 1;
+    std::vector<ReleasedRow> rows(k);
+    for (uint32_t i = 0; i < k; i++) {
+        rows[i].w = (pl0[i * 4] + pl1[i * 4]) & wmask;
+        rows[i].j = (uint32_t)(pl0[i * 4 + 1] + pl1[i * 4 + 1]);
+        rows[i].k_lo = pl0[i * 4 + 2] + pl1[i * 4 + 2];
+        rows[i].k_hi = pl0[i * 4 + 3] + pl1[i * 4 + 3];
+    }
+    std::sort(rows.begin(), rows.end(),
+        [](const ReleasedRow &a, const ReleasedRow &b) { return a.w > b.w; });
+    return rows;
+}
+
+// Decrypts one store row with the reconstructed key and returns the
+// unpacked document.
+bool DecryptRow(const std::string &store, uint32_t L, const ReleasedRow &r, std::string *id,
+    std::string *text) {
+    const size_t row = StoreRowBytes(L);
+    std::vector<uint8_t> pt(L), ct(row);
+    memcpy(ct.data(), store.data() + (size_t)r.j * row, row);
+    uint8_t key[16];
+    memcpy(key, &r.k_lo, 8);
+    memcpy(key + 8, &r.k_hi, 8);
+    if (!GcmDecrypt(key, r.j, ct.data(), L, pt.data())) return false;
+    return DocUnpack(pt.data(), L, id, text);
+}
+
+// A synthetic corpus at N = 2^14 end to end: the released rows carry
+// (w, j, K_j); every K_j decrypts its store row to the synthetic document.
+void TestSyntheticStore() {
+    const uint32_t N = 1u << 14, L = 512;
+    char tmpl[] = "/dev/shm/p2rag-impl-f3-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    uint8_t seed[16] = {21, 21, 21, 21};
+    DealerSetup(dir, N, kEmbdim, 0, L, seed);
+    E2eCtx ctx;
+    ctx.setup_dir = dir;
+    ctx.meta = LoadSetupMeta(dir);
+    EnsureDcfInit(ctx.meta);
+    CHECK(ctx.meta.doc_len == L);
+    QueryParams qp = QueryParams::FromProfile(N, 16);
+    uint8_t qseed[16];
+    PrfStream(seed).Bytes(8192, 16, qseed);
+    std::vector<uint64_t> pl0, pl1;
+    int restarts = 0;
+    bool r = RunE2e(
+        ctx, N, 16, {qp, qp, qp, qp, qp, qp}, 0, qseed, &restarts, nullptr, nullptr, &pl0, &pl1);
+    CHECK(r);
+    const std::string store = ReadFileBytes(dir + "/s0/store.bin", (size_t)N * StoreRowBytes(L));
+    CHECK(store == ReadFileBytes(dir + "/s1/store.bin", (size_t)N * StoreRowBytes(L)));
+    int bad = 0;
+    for (const ReleasedRow &row : ReleasedRows(pl0, pl1, 16, N)) {
+        std::string id, text;
+        if (!DecryptRow(store, L, row, &id, &text)) {
+            bad++;
+            continue;
+        }
+        uint8_t tseed0[16], tseed[16];
+        PrfStream::DeriveKey(seed, 10, tseed0);
+        PrfStream::DeriveKey(tseed0, row.j, tseed);
+        std::string want;
+        GenSyntheticText(tseed, L - kDocHeaderBytes, &want);
+        if (!id.empty() || text != want) bad++;
+    }
+    CHECK(bad == 0);
+    printf("synthetic corpus N=2^14: %d/%u rows decrypt to their text -> %s\n", 16 - bad, 16,
+        bad == 0 && r ? "ok" : "FAIL");
+    std::string cmd = "rm -rf " + dir;
+    if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+}
+
+// The data-owner import on a small real-format corpus: random float
+// embeddings (.npy) and random JSONL documents (mixed id kinds, escapes,
+// one over-long text). Verifies the permutation, the quantization, the
+// owner map, an end-to-end query, and that every released key decrypts
+// the right ciphertext (locally, straight from the store).
+void TestOwnerImport() {
+    const uint32_t N = 512, L = 256;
+    char tmpl[] = "/dev/shm/p2rag-impl-f3i-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    uint8_t seed[16] = {31, 31, 31, 31};
+
+    // Source corpus: deterministic random embeddings and documents. Doc 7
+    // is too long for L and must come back truncated.
+    std::vector<float> emb((size_t)N * kEmbdim);
+    {
+        std::vector<uint64_t> raw((size_t)N * kEmbdim / 2 + 2);
+        PrfStream(seed).Bytes(0, raw.size() * 8, (uint8_t *)raw.data());
+        for (size_t i = 0; i < emb.size(); i++) {
+            uint64_t v = raw[i / 2] >> (i % 2 ? 32 : 0);
+            emb[i] = (float)((double)(v & 0xFFFFFF) / 16777216.0 * 2.0 - 1.0);
+        }
+    }
+    const std::string emb_path = dir + "-emb.npy";
+    {
+        const std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
+            std::to_string(N) + ", " + std::to_string(kEmbdim) + "), }";
+        size_t hlen = dict.size() + 1;
+        while ((10 + hlen) % 64 != 0) hlen++;
+        std::string hdr = dict;
+        hdr.resize(hlen - 1, ' ');
+        hdr += '\n';
+        FILE *f = fopen(emb_path.c_str(), "wb");
+        if (f == nullptr) exit(1);
+        const uint8_t magic[8] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0};
+        uint16_t l16 = (uint16_t)hdr.size();
+        fwrite(magic, 1, 8, f);
+        fwrite(&l16, 2, 1, f);
+        fwrite(hdr.data(), 1, hdr.size(), f);
+        fwrite(emb.data(), 4, emb.size(), f);
+        fclose(f);
+    }
+    std::vector<JsonlDoc> docs(N);
+    for (uint32_t i = 0; i < N; i++) {
+        docs[i].id = (i % 2 == 0) ? std::to_string(1000000 + i) : "i\"d\\" + std::to_string(i);
+        docs[i].text = "text \xc3\xa9 \"quoted\" \\ " + std::to_string(i);
+        if (i == 7) docs[i].text = std::string(400, 'x') + " tail";
+    }
+    const std::string docs_path = dir + "-docs.jsonl";
+    {
+        FILE *f = fopen(docs_path.c_str(), "w");
+        if (f == nullptr) exit(1);
+        for (uint32_t i = 0; i < N; i++) {
+            if (i % 2 == 0)
+                fprintf(f, "{\"id\": %s, \"text\": \"%s\"}\n", docs[i].id.c_str(),
+                    JsonEscape(docs[i].text).c_str());
+            else
+                fprintf(f, "{\"id\": \"%s\", \"text\": \"%s\"}\n", JsonEscape(docs[i].id).c_str(),
+                    JsonEscape(docs[i].text).c_str());
+        }
+        fclose(f);
+    }
+
+    size_t truncated = 0;
+    DealerImport(dir, emb_path, docs_path, L, true, seed, &truncated);
+    CHECK(truncated == 1);
+
+    // The released index j is a random label: row j of X must be the
+    // quantized embedding of source document pi[j].
+    std::vector<uint32_t> pi;
+    {
+        uint8_t perm_seed[16];
+        PrfStream::DeriveKey(seed, 9, perm_seed);
+        RandomPermutation(N, perm_seed, &pi);
+    }
+    const uint64_t *X2 = MapFile(dir + "/X.bin", (size_t)N * kEmbdim * 8);
+    int bad = 0;
+#pragma omp parallel for reduction(+ : bad)
+    for (int64_t j = 0; j < (int64_t)N; j++) {
+        std::vector<double> row(kEmbdim);
+        for (uint32_t t = 0; t < kEmbdim; t++) row[t] = emb[(size_t)pi[j] * kEmbdim + t];
+        std::vector<uint64_t> q(kEmbdim);
+        QuantizeUnit(row.data(), kEmbdim, q.data());
+        if (memcmp(q.data(), X2 + (size_t)j * kEmbdim, (size_t)kEmbdim * 8) != 0) bad++;
+    }
+    CHECK(bad == 0);
+    // Owner map: j -> the source id.
+    {
+        std::string map = ReadFileBytes(dir + "/owner_map.jsonl", (size_t)64 << 20);
+        size_t line = 0;
+        int map_bad = 0;
+        for (uint32_t j = 0; j < N; j++) {
+            size_t end = map.find('\n', line);
+            if (end == std::string::npos) {
+                map_bad++;
+                break;
+            }
+            std::string l = map.substr(line, end - line);
+            line = end + 1;
+            std::string id;
+            if (!JsonFieldString(l, "id", &id) || id != docs[pi[j]].id) map_bad++;
+        }
+        CHECK(map_bad == 0);
+    }
+
+    // End-to-end query on the imported corpus, then decrypt every released
+    // row against its source document.
+    E2eCtx ctx;
+    ctx.setup_dir = dir;
+    ctx.meta = LoadSetupMeta(dir);
+    EnsureDcfInit(ctx.meta);
+    QueryParams qp = QueryParams::FromProfile(N, 16);
+    uint8_t qseed[16];
+    PrfStream(seed).Bytes(12288, 16, qseed);
+    std::vector<uint64_t> pl0, pl1;
+    int restarts = 0;
+    bool r = RunE2e(
+        ctx, N, 16, {qp, qp, qp, qp, qp, qp}, 0, qseed, &restarts, nullptr, nullptr, &pl0, &pl1);
+    CHECK(r);
+    const std::string store = ReadFileBytes(dir + "/s0/store.bin", (size_t)N * StoreRowBytes(L));
+    CHECK(store == ReadFileBytes(dir + "/s1/store.bin", (size_t)N * StoreRowBytes(L)));
+    int dec_bad = 0;
+    for (const ReleasedRow &row : ReleasedRows(pl0, pl1, 16, N)) {
+        std::string id, text;
+        if (!DecryptRow(store, L, row, &id, &text)) {
+            dec_bad++;
+            continue;
+        }
+        const JsonlDoc &src = docs[pi[row.j]];
+        std::string want_text = src.text;
+        if (8 + src.id.size() + want_text.size() > L) want_text.resize(L - 8 - src.id.size());
+        if (id != src.id || text != want_text) dec_bad++;
+    }
+    CHECK(dec_bad == 0);
+    printf("owner import: permutation %d bad rows, %d/%u decrypt mismatches -> %s\n", bad, dec_bad,
+        16, bad == 0 && dec_bad == 0 && r && truncated == 1 ? "ok" : "FAIL");
+    munmap((void *)X2, (size_t)N * kEmbdim * 8);
+    std::string cmd = "rm -rf " + dir + " " + emb_path + " " + docs_path;
     if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
 }
 
@@ -1232,7 +1479,7 @@ void TestTieExhaustive() {
             uint8_t seed[16];
             PrfStream((const uint8_t *)"tie-setup-seed0")
                 .Bytes((uint64_t)(tie_mode * 100000 + N) * 16, 16, seed);
-            DealerSetup(dir, N, kEmbdim, tie_mode, seed);
+            DealerSetup(dir, N, kEmbdim, tie_mode, 512, seed);
             E2eCtx ctx;
             ctx.setup_dir = dir;
             ctx.meta = LoadSetupMeta(dir);
@@ -1361,13 +1608,13 @@ void TestRestartHarness() {
             }
             // Spot verification (first query and every 128th).
             if (rc_int == 1 && (q % 128 == shard_i)) {
-                if (positions[0] != positions[1] || payload[0].size() != (size_t)k * 3) wrong++;
+                if (positions[0] != positions[1] || payload[0].size() != (size_t)k * 4) wrong++;
                 else {
                     const uint64_t *X2 =
                         MapFile(std::string(sdir_env) + "/X.bin", (size_t)N * kEmbdim * 8);
                     std::vector<uint8_t> got(N, 0);
                     for (uint32_t i = 0; i < k; i++) {
-                        uint64_t idx = payload[0][i * 3] + payload[1][i * 3];
+                        uint64_t idx = payload[0][i * 4 + 1] + payload[1][i * 4 + 1];
                         if (idx < N) got[idx] = 1;
                     }
                     std::vector<uint8_t> want = PlainTopK(X2, p.data(), N, kEmbdim, k);
@@ -1424,6 +1671,8 @@ int main(int argc, char **argv) {
         TestValidityGate();
         TestPlaintextAttack();
         TestServeE2E();
+        TestSyntheticStore();
+        TestOwnerImport();
     }
     TestRestartHarness();
     TestTieExhaustive();

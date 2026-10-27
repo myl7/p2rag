@@ -42,7 +42,8 @@ CSV_FIELDS = [
     "bytes_dot", "bytes_shuffle", "bytes_level1", "bytes_level2",
     "bytes_level3", "bytes_final",
     "mat_created_mb", "mat_deleted_mb", "shm_peak_mb", "load1",
-    "mem_avail_gb", "dealer_s", "regens", "q_wall_ms",
+    "mem_avail_gb", "load1_peer", "mem_avail_gb_peer", "dealer_s", "regens",
+    "q_wall_ms",
 ]
 
 CSV_FILE = None
@@ -161,6 +162,13 @@ def git_hash():
         return f.read().strip()
 
 
+def host_load_mem():
+    """1-minute load and MemAvailable (GB) of this host, right now."""
+    with open("/proc/loadavg") as f:
+        load1 = float(f.read().split()[0])
+    return load1, mem_avail_gb()
+
+
 def free_port():
     import socket
     s = socket.socket()
@@ -180,7 +188,7 @@ def ensure_setup(N, ties=False):
     if not os.path.exists(os.path.join(d, "meta.bin")) or \
             not os.path.exists(os.path.join(d, "s0", "K.bin")):
         os.makedirs(REPO_SETUP, exist_ok=True)
-        sh(f"{BIN}/p2rag_dealer setup --dir {d} --N {N} "
+        sh(f"{BIN}/p2rag_dealer setup --dir {d} --N {N} --L 512 "
            f"--seed {os.urandom(16).hex()}" + (" --ties 1" if ties else ""))
     return d
 
@@ -264,6 +272,7 @@ def _write_rows(csvw, stats_files, verify_path, tag, git, cmd0, N, k,
                     "mat_deleted_mb": mat_deleted / 2**20,
                     "shm_peak_mb": shm_peak / 2**20,
                     "load1": load1, "mem_avail_gb": ma,
+                    "load1_peer": "", "mem_avail_gb_peer": "",
                     "dealer_s": dealer_s, "regens": regens,
                     "q_wall_ms": q_wall_ms,
                 })
@@ -334,11 +343,13 @@ def copy_results():
 
 
 def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
-                qid, tag, user_seed, load1, ma):
+                qid, tag, user_seed):
     """One query with 1-attempt material. Returns dict or 'watchdog'.
 
     Material files are deleted here right after the run so at most one
     query's files ever exist."""
+    # Per-query host state, recorded with every measurement row.
+    qload1, qmem = host_load_mem()
     sh(f"mkdir -p {tmp_setup}/s0 {tmp_setup}/s1")
     sh(f"cp {setup}/meta.bin {tmp_setup}/ 2>/dev/null || true")
     t0 = time.time()
@@ -405,7 +416,8 @@ def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
             pass
     return {"kind": kind, "created": created, "deleted": created,
             "stats": (stats0, stats1), "verify": verify,
-            "cmd0": cmd0_ref[0], "dealer_s": dealer_s}
+            "cmd0": cmd0_ref[0], "dealer_s": dealer_s,
+            "load1": qload1, "mem_avail_gb": qmem}
 
 
 def run_point(csvw, git, N, k, threads, delay_ns, bw_bps, queries,
@@ -429,7 +441,7 @@ def run_point(csvw, git, N, k, threads, delay_ns, bw_bps, queries,
                 try:
                     r = _query_once(N, k, threads, delay_ns, bw_bps,
                                     setup, tmp_setup, qi,
-                                    f"{tag}_q{qi}", user_seed, load1, ma)
+                                    f"{tag}_q{qi}", user_seed)
                 except RuntimeError as e:
                     print(f"  q{qi} launch/dealer error ({e}); retrying",
                           flush=True)
@@ -452,7 +464,7 @@ def run_point(csvw, git, N, k, threads, delay_ns, bw_bps, queries,
                         r["cmd0"], N, k, threads, delay_ns / 1e6,
                         bw_bps * 8 / 1e6 if bw_bps > 0 else 0,
                         r["dealer_s"], regens, r["created"], r["deleted"],
-                        r["created"], load1, ma,
+                        r["created"], r["load1"], r["mem_avail_gb"],
                         q_wall_ms=(time.time() - qw0) * 1e3)
             CSV_FILE.flush()
             copy_results()

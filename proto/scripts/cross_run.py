@@ -32,6 +32,14 @@ def ssh_run(host, cmd, **kw):
                           text=True, **kw)
 
 
+def host_load_mem(host):
+    """1-minute load and MemAvailable (GB) of one host, right now."""
+    up = ssh_run(host, "cat /proc/loadavg").stdout.split()
+    load1 = float(up[0]) if up else 0.0
+    mem = ssh_run(host, "awk '/MemAvailable/{print $2}' /proc/meminfo").stdout.strip()
+    return load1, (int(mem) / 1024 / 1024 if mem else 0.0)
+
+
 def wait_ready(proc, timeout=900):
     deadline = time.time() + timeout
     lines = []
@@ -98,6 +106,9 @@ def main():
                     print(f"  {host} busy (load {up[0]}), waiting")
                     time.sleep(60)
             port_peer, port_u0, port_u1 = (pick_ports()[0] for _ in range(3))
+            # Per-query host state of both hosts, recorded with every row.
+            a_load = host_load_mem(A)
+            b_load = host_load_mem(B)
             dealer_seed = os.urandom(16).hex()
             # Same dealer seed on both hosts -> identical material.
             for host, d in ((A, f"{SETUP}/N{N}_crossA"),
@@ -176,6 +187,8 @@ def main():
                         "level2_wall_ms": st["level2_wall_ns"] / 1e6,
                         "level3_wall_ms": st["level3_wall_ns"] / 1e6,
                         "final_wall_ms": st["final_wall_ns"] / 1e6,
+                        "load1": a_load[0], "mem_avail_gb": a_load[1],
+                        "load1_peer": b_load[0], "mem_avail_gb_peer": b_load[1],
                         "restarts": st.get("restarts", ""),
                         "rounds_total": st.get("rounds_total", ""),
                         "evals": st.get("evals", ""),

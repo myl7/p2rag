@@ -34,13 +34,16 @@ The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
   selection-profile table.
 - `src/material.{h,cpp}` — per-attempt material: query parameters, byte
   layout, and the mmap reader with consuming cursors.
-- `src/dealer.{h,cpp}` — corpus setup (X shares, B, E, document keys) and
-  per-attempt material generation.
+- `src/dealer.{h,cpp}` — corpus setup (synthetic and data-owner import:
+  random permutation, shared quantization, X shares, document keys,
+  ciphertext store) and per-attempt material generation.
+- `src/store.{h,cpp}` — the document store: AES-128-GCM rows under K_j,
+  document plaintext packing, and the .npy/raw and JSONL readers.
 - `src/query.{h,cpp}` — the server side of one query (validity gate, dot
   product, shuffle, selection levels, final stage, payload, and the
   user-connection serving loop).
 - `src/main_dealer.cpp`, `main_server.cpp`, `main_user.cpp` — the binaries
-  `p2rag_dealer`, `p2rag_server`, `p2rag_user`.
+  `p2rag_dealer` (setup / import / material), `p2rag_server`, `p2rag_user`.
 - `src/tests.cpp` — unit + e2e tests (`p2rag_test`), including the
   exhaustive-k tie harness and the big-N restart-rate harness.
 - `src/fss_test.cu` — direct tests of the vendored-fss compact key layout
@@ -83,9 +86,11 @@ ssh cs11369a ./build/proto/p2rag_fss_test      # vendored-fss compact layout
 
 The suite covers the comparison gadget (wrap boundaries and ties at the
 composite-key width), both shuffle steps, compaction, the profile table,
-per-(qid, attempt) seed domains, k edges, forced-capacity restarts, and an
+per-(qid, attempt) seed domains, k edges, forced-capacity restarts, an
 exhaustive-k sweep with branch counters (pivot hits, take-all, skip to
-final, all P2 buckets, restarts at each level). The validity gate has its
+final, all P2 buckets, restarts at each level), the data-owner import on a
+real-format corpus, and key release (the payload rows decrypt to the right
+documents). The validity gate has its
 own tests: the interval-arc identity (exhaustive on a small ring, at the
 2^64 wrap boundaries with the real 64-bit DCF), 10^4 honest queries,
 norm/coordinate boundary vectors, wrap attempts, the 2^34 e_n attack in a
@@ -119,7 +124,14 @@ numactl --physcpubind=36-71 --membind=1 ./build/proto/p2rag_server \
 bandwidth (0 = unlimited). The user's request carries k and the query
 shares; the servers resolve the profile from k and reply with a status
 byte (reject for queries outside the valid set or on public-input
-disagreement) followed on success by the selection. The user verifies the
+disagreement) followed on success by the k payload rows (w share, index
+share, K share) in a shared order. The user orders the rows by the
+reconstructed composite key w. `--q-file` takes query embeddings (float32
+rows, .npy or raw) instead of generating random queries. Import a
+real corpus with `p2rag_dealer import --dir D --emb F --docs F --L bytes`
+(JSONL documents; the corpus is permuted and quantized; owner_map.jsonl
+maps the released index to the source id; re-encrypting an updated
+document needs a fresh K_j). The user verifies the
 returned selection against the plaintext composite-key top-k and exits
 non-zero on any mismatch or reject. Supported k is 1 to min(1024, N/32);
 anything else is rejected at the dealer and at both servers.

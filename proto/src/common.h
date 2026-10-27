@@ -96,6 +96,9 @@ int64_t ArgInt(int argc, char **argv, const char *name, int64_t dflt);
 // Parses a 32-char hex string into 16 bytes (random on "auto").
 void ArgSeed16(int argc, char **argv, const char *name, uint8_t out[16]);
 
+// True when the bare flag --name is present.
+bool ArgFlag(int argc, char **argv, const char *name);
+
 // Plaintext reference selection over the composite keys
 // key_j = ((d_j + 2^33) << tau) + j, where d_j = X_j . p (fixed point).
 // X is N*m words, p is m words. Returns a bit vector (one byte per doc).

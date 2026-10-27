@@ -22,24 +22,44 @@
 
 #include "common.h"
 #include "material.h"
+#include "store.h"
 
 namespace p2rag {
 
 struct SetupMeta {
     Params par;             // N, m (k is per query)
     uint32_t ties = 0;      // tie-stress dataset
+    uint32_t doc_len = 0;   // public document plaintext length L
     uint8_t seed_x[16];     // X seed
     uint8_t seed_b0[16];    // B0 stream seed (S0's B share)
     uint8_t seed_b1[16];    // B1 stream seed
     uint8_t prg_state[64];  // DCF PRG state, shared by dealer and servers
 };
 
-// Generates setup under `dir`: s0/E.bin, s0/B.bin, s1/E.bin, s1/B.bin,
-// s0/K.bin, s1/K.bin, X.bin, meta.bin (SetupMeta). ties mode: 0 = all
-// distinct; 1 = N/64 distinct vectors repeated ~64x; 2 = N/16 distinct
-// ~16x; 3 = every value exactly twice. Ties land top-k cuts inside tie
-// groups.
-void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, const uint8_t seed[16]);
+// Generates a synthetic corpus under `dir`: s0/E.bin, s0/B.bin, s1/E.bin,
+// s1/B.bin, s0/K.bin, s1/K.bin, X.bin, s0/store.bin, s1/store.bin (random
+// texts of length doc_len), meta.bin. ties mode: 0 = all distinct;
+// 1 = N/64 distinct vectors repeated ~64x; 2 = N/16 distinct ~16x; 3 =
+// every value exactly twice. Ties land top-k cuts inside tie groups.
+void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, uint32_t doc_len,
+    const uint8_t seed[16]);
+
+// Data-owner corpus import: reads embeddings (float32 rows, .npy or raw
+// P2RF header) and documents (JSONL {"id", "text"} in the same order),
+// applies a uniformly random permutation (so the released index j is a
+// random label carrying no corpus metadata), quantizes with the shared
+// quantizer, and writes the same layout as DealerSetup with the real
+// texts, plus owner_map.jsonl (the data owner keeps the map from j to the
+// original id). A document whose id + text do not fit doc_len is an error
+// unless truncate is set (the text is cut and counted in *truncated_out).
+// Re-encrypting a document after an update must draw a new K_j (the nonce
+// is public and fixed per index; see store.h).
+void DealerImport(const std::string &dir, const std::string &emb_path, const std::string &docs_path,
+    uint32_t doc_len, bool truncate, const uint8_t seed[16], size_t *truncated_out);
+
+// A uniformly random permutation of [0, n) derived from seed (Fisher-Yates
+// over a seeded mt19937_64 stream).
+void RandomPermutation(uint32_t n, const uint8_t seed[16], std::vector<uint32_t> *pi);
 
 SetupMeta LoadSetupMeta(const std::string &dir);
 

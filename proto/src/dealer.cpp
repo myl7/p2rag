@@ -15,6 +15,8 @@
 #include <numeric>
 #include <random>
 
+#include <functional>
+
 #include "prng.h"
 
 namespace p2rag {
@@ -133,16 +135,18 @@ void MaskPool(
 }
 
 void WriteMeta(const std::string &dir, const SetupMeta &meta) {
-    std::vector<uint8_t> buf(4 + 4 + 4 + 4 + 16 + 16 + 16 + 64);
+    std::vector<uint8_t> buf(4 + 4 + 4 + 4 + 4 + 4 + 16 + 16 + 16 + 64);
     uint32_t magic = kMetaMagic;
     memcpy(buf.data(), &magic, 4);
     memcpy(buf.data() + 4, &meta.par.N, 4);
     memcpy(buf.data() + 8, &meta.par.m, 4);
     memcpy(buf.data() + 12, &meta.ties, 4);
-    memcpy(buf.data() + 16, meta.seed_x, 16);
-    memcpy(buf.data() + 32, meta.seed_b0, 16);
-    memcpy(buf.data() + 48, meta.seed_b1, 16);
-    memcpy(buf.data() + 64, meta.prg_state, 64);
+    memcpy(buf.data() + 16, &meta.doc_len, 4);
+    // 4 bytes reserved (offset 20).
+    memcpy(buf.data() + 24, meta.seed_x, 16);
+    memcpy(buf.data() + 40, meta.seed_b0, 16);
+    memcpy(buf.data() + 56, meta.seed_b1, 16);
+    memcpy(buf.data() + 72, meta.prg_state, 64);
     WriteFileBytes(dir + "/meta.bin", buf.data(), buf.size());
 }
 
@@ -173,6 +177,10 @@ void EnsureDcfInit(const SetupMeta &meta) {
 
 SetupMeta LoadSetupMeta(const std::string &dir) {
     std::string data = ReadFileBytes(dir + "/meta.bin", 4096);
+    if (data.size() < 136) {
+        fprintf(stderr, "bad setup meta size in %s\n", dir.c_str());
+        exit(1);
+    }
     SetupMeta meta;
     uint32_t magic = 0;
     memcpy(&magic, data.data(), 4);
@@ -183,52 +191,23 @@ SetupMeta LoadSetupMeta(const std::string &dir) {
     memcpy(&meta.par.N, data.data() + 4, 4);
     memcpy(&meta.par.m, data.data() + 8, 4);
     memcpy(&meta.ties, data.data() + 12, 4);
-    memcpy(meta.seed_x, data.data() + 16, 16);
-    memcpy(meta.seed_b0, data.data() + 32, 16);
-    memcpy(meta.seed_b1, data.data() + 48, 16);
-    memcpy(meta.prg_state, data.data() + 64, 64);
+    memcpy(&meta.doc_len, data.data() + 16, 4);
+    memcpy(meta.seed_x, data.data() + 24, 16);
+    memcpy(meta.seed_b0, data.data() + 40, 16);
+    memcpy(meta.seed_b1, data.data() + 56, 16);
+    memcpy(meta.prg_state, data.data() + 72, 64);
     return meta;
 }
 
-void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, const uint8_t seed[16]) {
-    if (ties && N < 64) {
-        fprintf(stderr, "tie mode needs N >= 64\n");
-        exit(1);
-    }
-    mkdir(dir.c_str(), 0755);
-    mkdir((dir + "/s0").c_str(), 0755);
-    mkdir((dir + "/s1").c_str(), 0755);
-    SetupMeta meta;
-    meta.par.N = N;
-    meta.par.m = m;
-    meta.ties = (uint32_t)ties;
-    PrfStream::DeriveKey(seed, 1, meta.seed_x);
-    PrfStream::DeriveKey(seed, 2, meta.seed_b0);
-    PrfStream::DeriveKey(seed, 3, meta.seed_b1);
-    uint8_t prg_seed[16];
-    PrfStream::DeriveKey(seed, 4, prg_seed);
-    PrfStream(prg_seed).Bytes(0, 64, meta.prg_state);
-    WriteMeta(dir, meta);
+void RandomPermutation(uint32_t n, const uint8_t seed[16], std::vector<uint32_t> *pi) {
+    RandPerm(n, seed, pi);
+}
 
-    // Payload keys: K_j random 128-bit, additively shared.
-    {
-        std::vector<uint64_t> k0((size_t)N * 2), k1((size_t)N * 2);
-        {
-            uint8_t kseed[16];
-            PrfStream::DeriveKey(seed, 7, kseed);
-            std::vector<uint64_t> kv((size_t)N * 2);
-            PrfStream(kseed).Bytes(0, (size_t)N * 2 * 8, (uint8_t *)kv.data());
-            std::vector<uint64_t> r((size_t)N * 2);
-            PrfStream::DeriveKey(seed, 8, kseed);
-            PrfStream(kseed).Bytes(0, (size_t)N * 2 * 8, (uint8_t *)r.data());
-            for (size_t i = 0; i < (size_t)N * 2; i++) {
-                k0[i] = r[i];
-                k1[i] = kv[i] - r[i];
-            }
-        }
-        WriteFileBytes(dir + "/s0/K.bin", k0.data(), (size_t)N * 16);
-        WriteFileBytes(dir + "/s1/K.bin", k1.data(), (size_t)N * 16);
-    }
+// Writes X.bin and the per-server E/B share files from a row source,
+// chunked: the full X never needs to live in RAM at once.
+void WriteShareFiles(const std::string &dir, const SetupMeta &meta,
+    const std::function<void(uint32_t, uint64_t *)> &row_of) {
+    const uint32_t N = meta.par.N, m = meta.par.m;
     const char *names[5] = {"/X.bin", "/s0/E.bin", "/s1/E.bin", "/s0/B.bin", "/s1/B.bin"};
     int fds[5];
     for (int i = 0; i < 5; i++) {
@@ -239,15 +218,11 @@ void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, const
             exit(1);
         }
     }
-    // Tie modes: 1 = N/64 distinct (cyclic), 2 = N/16 distinct (cyclic),
-    // 3 = every value exactly twice (pairs, doc = j/2).
-    uint32_t group = ties == 3 ? (N + 1) / 2 : ties == 2 ? N / 16 : N / 64;
-    size_t rows_per_chunk = 128;
+    const size_t rows_per_chunk = 128;
 #pragma omp parallel
     {
         std::vector<uint64_t> x((size_t)rows_per_chunk * m), b0((size_t)rows_per_chunk * m),
             b1((size_t)rows_per_chunk * m), e((size_t)rows_per_chunk * m);
-        uint8_t rk[16];
         PrfStream s0(meta.seed_b0), s1(meta.seed_b1);
 #pragma omp for schedule(static)
         for (int64_t chunk = 0; chunk < (int64_t)((N + rows_per_chunk - 1) / rows_per_chunk);
@@ -258,11 +233,7 @@ void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, const
             s0.Bytes((uint64_t)r0 * m * 8, words * 8, (uint8_t *)b0.data());
             s1.Bytes((uint64_t)r0 * m * 8, words * 8, (uint8_t *)b1.data());
             for (size_t j = 0; j < nr; j++) {
-                uint32_t doc = ties == 0 ? (uint32_t)(r0 + j)
-                    : ties == 3          ? (uint32_t)((r0 + j) / 2)
-                                         : (uint32_t)((r0 + j) % group);
-                PrfStream::DeriveKey(meta.seed_x, doc, rk);
-                GenQueryFixed(rk, m, &x[j * m]);
+                row_of((uint32_t)(r0 + j), &x[j * m]);
                 for (uint32_t t = 0; t < m; t++)
                     e[j * m + t] = x[j * m + t] - b0[j * m + t] - b1[j * m + t];
             }
@@ -278,6 +249,230 @@ void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, const
         }
     }
     for (int i = 0; i < 5; i++) close(fds[i]);
+}
+
+// Fresh 128-bit document keys K_j, written as word-wise additive shares,
+// and the per-server ciphertext stores (identical content).
+void WriteKeysAndStore(const std::string &dir, const uint8_t seed[16], uint32_t N, uint32_t doc_len,
+    const std::function<void(uint32_t, JsonlDoc *)> &doc_of, bool truncate, size_t *truncated_out) {
+    std::vector<uint64_t> kv((size_t)N * 2), k0((size_t)N * 2), k1((size_t)N * 2);
+    {
+        uint8_t kseed[16];
+        PrfStream::DeriveKey(seed, 7, kseed);
+        PrfStream(kseed).Bytes(0, (size_t)N * 2 * 8, (uint8_t *)kv.data());
+        std::vector<uint64_t> r((size_t)N * 2);
+        PrfStream::DeriveKey(seed, 8, kseed);
+        PrfStream(kseed).Bytes(0, (size_t)N * 2 * 8, (uint8_t *)r.data());
+        for (size_t i = 0; i < (size_t)N * 2; i++) {
+            k0[i] = r[i];
+            k1[i] = kv[i] - r[i];
+        }
+    }
+    WriteFileBytes(dir + "/s0/K.bin", k0.data(), (size_t)N * 16);
+    WriteFileBytes(dir + "/s1/K.bin", k1.data(), (size_t)N * 16);
+
+    const size_t row = StoreRowBytes(doc_len);
+    const char *paths[2] = {"s0/store.bin", "s1/store.bin"};
+    int fds[2];
+    for (int i = 0; i < 2; i++) {
+        std::string p = dir + "/" + paths[i];
+        fds[i] = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fds[i] < 0) {
+            fprintf(stderr, "cannot create %s\n", p.c_str());
+            exit(1);
+        }
+    }
+    size_t truncated = 0;
+    long pack_failed = -1;
+    const size_t rows_per_chunk = 256;
+#pragma omp parallel reduction(+ : truncated)
+    {
+        std::vector<uint8_t> pt(doc_len), ct(row);
+        JsonlDoc doc;
+#pragma omp for schedule(static)
+        for (int64_t c = 0; c < (int64_t)((N + rows_per_chunk - 1) / rows_per_chunk); c++) {
+            size_t r0 = (size_t)c * rows_per_chunk;
+            size_t nr = std::min<size_t>(rows_per_chunk, N - r0);
+            for (size_t j = 0; j < nr; j++) {
+                const uint32_t idx = (uint32_t)(r0 + j);
+                bool was_trunc = false;
+                if (doc_of) {
+                    doc_of(idx, &doc);
+                    if (!DocPack(doc.id, doc.text, doc_len, truncate, &pt, &was_trunc)) {
+                        // Record and fail after the region: exiting inside
+                        // the parallel section is not safe.
+#pragma omp critical
+                        {
+                            if (pack_failed < 0) pack_failed = (long)idx;
+                        }
+                        continue;
+                    }
+                } else {
+                    uint8_t tseed[16];
+                    PrfStream::DeriveKey(seed, 10, tseed);
+                    // Synthetic documents: no id, a deterministic random text
+                    // that fills the plaintext.
+                    PrfStream::DeriveKey(tseed, idx, tseed);
+                    std::string text;
+                    GenSyntheticText(tseed, doc_len - kDocHeaderBytes, &text);
+                    DocPack("", text, doc_len, false, &pt, &was_trunc);
+                }
+                if (was_trunc) truncated++;
+                uint8_t key[16];
+                memcpy(key, &kv[(size_t)idx * 2], 8);
+                memcpy(key + 8, &kv[(size_t)idx * 2 + 1], 8);
+                GcmEncrypt(key, idx, pt.data(), doc_len, ct.data());
+                ssize_t rc;
+                rc = pwrite(fds[0], ct.data(), row, (off_t)((size_t)idx * row));
+                rc = pwrite(fds[1], ct.data(), row, (off_t)((size_t)idx * row));
+                (void)rc;
+            }
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (fsync(fds[i]) != 0) {
+            fprintf(stderr, "fsync failed\n");
+            exit(1);
+        }
+        close(fds[i]);
+    }
+    if (pack_failed >= 0) {
+        fprintf(
+            stderr, "document %ld does not fit doc_len %u; use --truncate\n", pack_failed, doc_len);
+        exit(1);
+    }
+    if (truncated_out) *truncated_out = truncated;
+}
+
+void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, uint32_t doc_len,
+    const uint8_t seed[16]) {
+    if (ties && N < 64) {
+        fprintf(stderr, "tie mode needs N >= 64\n");
+        exit(1);
+    }
+    if (doc_len < kDocHeaderBytes) {
+        fprintf(stderr, "doc length must be at least %zu\n", kDocHeaderBytes);
+        exit(1);
+    }
+    mkdir(dir.c_str(), 0755);
+    mkdir((dir + "/s0").c_str(), 0755);
+    mkdir((dir + "/s1").c_str(), 0755);
+    SetupMeta meta;
+    meta.par.N = N;
+    meta.par.m = m;
+    meta.ties = (uint32_t)ties;
+    meta.doc_len = doc_len;
+    PrfStream::DeriveKey(seed, 1, meta.seed_x);
+    PrfStream::DeriveKey(seed, 2, meta.seed_b0);
+    PrfStream::DeriveKey(seed, 3, meta.seed_b1);
+    uint8_t prg_seed[16];
+    PrfStream::DeriveKey(seed, 4, prg_seed);
+    PrfStream(prg_seed).Bytes(0, 64, meta.prg_state);
+    WriteMeta(dir, meta);
+
+    // Tie modes: 1 = N/64 distinct (cyclic), 2 = N/16 distinct (cyclic),
+    // 3 = every value exactly twice (pairs, doc = j/2).
+    const uint32_t group = ties == 3 ? (N + 1) / 2 : ties == 2 ? N / 16 : N / 64;
+    WriteShareFiles(dir, meta, [&](uint32_t j, uint64_t *x) {
+        uint32_t doc = ties == 0 ? j : ties == 3 ? j / 2 : j % group;
+        uint8_t rk[16];
+        PrfStream::DeriveKey(meta.seed_x, doc, rk);
+        GenQueryFixed(rk, m, x);
+    });
+    WriteKeysAndStore(dir, seed, N, doc_len, nullptr, false, nullptr);
+}
+
+void DealerImport(const std::string &dir, const std::string &emb_path, const std::string &docs_path,
+    uint32_t doc_len, bool truncate, const uint8_t seed[16], size_t *truncated_out) {
+    std::vector<float> emb;
+    uint32_t n = 0, m = 0;
+    if (!LoadFloatMatrix(emb_path, &emb, &n, &m)) exit(1);
+    if (m != kEmbdim) {
+        fprintf(stderr, "embedding width %u, want %u\n", m, kEmbdim);
+        exit(1);
+    }
+    if (doc_len < kDocHeaderBytes) {
+        fprintf(stderr, "doc length must be at least %zu\n", kDocHeaderBytes);
+        exit(1);
+    }
+    std::vector<JsonlDoc> docs;
+    {
+        std::string data = ReadFileBytes(docs_path, (size_t)8 << 30);
+        size_t start = 0;
+        while (start < data.size()) {
+            size_t end = data.find('\n', start);
+            if (end == std::string::npos) end = data.size();
+            if (end > start) {
+                docs.emplace_back();
+                if (!ParseJsonlDoc(data.substr(start, end - start), &docs.back())) {
+                    fprintf(stderr, "malformed document line %zu\n", docs.size());
+                    exit(1);
+                }
+            }
+            start = end + 1;
+        }
+    }
+    if (docs.size() != n) {
+        fprintf(stderr, "%zu documents for %u embeddings: counts must match\n", docs.size(), n);
+        exit(1);
+    }
+
+    // Random label: permute first, then everything downstream (X rows,
+    // keys, ciphertexts) is indexed by the permuted position.
+    std::vector<uint32_t> pi;
+    {
+        uint8_t perm_seed[16];
+        PrfStream::DeriveKey(seed, 9, perm_seed);
+        RandomPermutation(n, perm_seed, &pi);
+    }
+    const uint32_t N = n;
+    std::vector<uint64_t> xq((size_t)N * m);
+#pragma omp parallel for
+    for (int64_t j = 0; j < (int64_t)N; j++) {
+        std::vector<double> row(m);
+        const float *src = emb.data() + (size_t)pi[j] * m;
+        double norm = 0;
+        for (uint32_t t = 0; t < m; t++) norm += (double)src[t] * src[t];
+        if (norm == 0) {
+            fprintf(stderr, "embedding %u is all zeros\n", pi[j]);
+            exit(1);
+        }
+        for (uint32_t t = 0; t < m; t++) row[t] = src[t];
+        QuantizeUnit(row.data(), m, &xq[(size_t)j * m]);
+    }
+
+    mkdir(dir.c_str(), 0755);
+    mkdir((dir + "/s0").c_str(), 0755);
+    mkdir((dir + "/s1").c_str(), 0755);
+    SetupMeta meta;
+    meta.par.N = N;
+    meta.par.m = m;
+    meta.ties = 0;
+    meta.doc_len = doc_len;
+    PrfStream::DeriveKey(seed, 1, meta.seed_x);
+    PrfStream::DeriveKey(seed, 2, meta.seed_b0);
+    PrfStream::DeriveKey(seed, 3, meta.seed_b1);
+    uint8_t prg_seed[16];
+    PrfStream::DeriveKey(seed, 4, prg_seed);
+    PrfStream(prg_seed).Bytes(0, 64, meta.prg_state);
+    WriteMeta(dir, meta);
+    WriteShareFiles(
+        dir, meta, [&](uint32_t j, uint64_t *x) { memcpy(x, &xq[(size_t)j * m], (size_t)m * 8); });
+    WriteKeysAndStore(
+        dir, seed, N, doc_len, [&](uint32_t j, JsonlDoc *doc) { *doc = docs[pi[j]]; }, truncate,
+        truncated_out);
+    // The data owner keeps the map from the released index to the source
+    // id (written once at import; not read by the servers).
+    {
+        FILE *f = fopen((dir + "/owner_map.jsonl").c_str(), "w");
+        if (f == nullptr) {
+            fprintf(stderr, "cannot create owner map\n");
+            exit(1);
+        }
+        for (uint32_t j = 0; j < N; j++)
+            fprintf(f, "{\"j\":%u,\"id\":\"%s\"}\n", j, JsonEscape(docs[pi[j]].id).c_str());
+        fclose(f);
+    }
 }
 
 void RegenerateX(const SetupMeta &meta, int ties, std::vector<uint64_t> *x) {

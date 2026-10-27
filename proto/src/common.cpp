@@ -150,6 +150,12 @@ int64_t ArgInt(int argc, char **argv, const char *name, int64_t dflt) {
     return dflt;
 }
 
+bool ArgFlag(int argc, char **argv, const char *name) {
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], name) == 0) return true;
+    return false;
+}
+
 void ArgSeed16(int argc, char **argv, const char *name, uint8_t out[16]) {
     std::string s = ArgStr(argc, argv, name, "auto");
     if (s == "auto") {

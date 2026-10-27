@@ -8,6 +8,7 @@
 
 # Python
 venv
+__pycache__/
 
 # Binary files
 *.png

@@ -41,7 +41,8 @@ void QueryDebugCheck(bool ok, const char *what);
 constexpr size_t kUserRequestBytes = 4 + (size_t)kEmbdim * 8;
 // Server reply: status byte (kReplyOk: payload follows; kReplyReject: the
 // query failed the validity gate, nothing else follows), then on ok the k
-// positions (u32 each) and the payload shares (3 words per position).
+// payload rows (4 words each, ascending shuffled-position order; the
+// positions themselves are not sent).
 constexpr uint8_t kReplyOk = 0;
 constexpr uint8_t kReplyReject = 1;
 
@@ -106,9 +107,10 @@ uint32_t ValidityNormArcShare(int party, uint64_t v, const MaterialFile &mat);
 // One attempt. Returns kRestart if the attempt must be redone with fresh
 // material and kReject if the query failed the validity gate (no payload
 // was released; selection never ran). On kComplete, fills out_positions
-// (shuffled positions) and the party's payload shares for the user (3
-// words per selected position: index, K_lo, K_hi). qp carries the
-// request's k; mat must be material of qp's profile class.
+// (shuffled positions) and the party's payload shares for the user (4
+// words per selected position, in ascending position order: w share,
+// index share, K_lo, K_hi). qp carries the request's k; mat must be
+// material of qp's profile class.
 QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E, const uint64_t *B,
     const uint64_t *K,  // N*2 words (this party)
     const uint64_t *p_share, MaterialFile &mat, Transport &peer, QueryStats *st,
