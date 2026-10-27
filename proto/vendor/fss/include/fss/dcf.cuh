@@ -4,6 +4,9 @@
  * @copyright Apache License, Version 2.0. Copyright (C) 2026 Yulong Ming <i@myl7.org>.
  * @author Yulong Ming <i@myl7.org>
  *
+ * Modified for P2RAG (2026-10-27): added the compact key layout, PackKey() and
+ * EvalCompact(); Eval() now runs through EvalWith(). See proto/vendor/fss/VENDORED.md.
+ *
  * @brief 2-party distributed comparison function (DCF).
  *
  * The scheme is from the paper, [_Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation_](https://eprint.iacr.org/2020/1392) (@ref dcf "1: the published version").
@@ -51,8 +54,24 @@
 #include <fss/group/uint.cuh>
 #include <fss/prg.cuh>
 #include <fss/util.cuh>
+#include <cstring>
 
 namespace fss {
+
+namespace detail {
+
+// Bytes of the 16B v buffer that a group's Into() can set, apart from the clamped LSB
+// of w. The compact key layout (Dcf::PackKey()) stores only these. P2RAG addition.
+template <typename Group>
+struct DcfValBytes {
+  static constexpr int value = 16;
+};
+template <typename T, T mod>
+struct DcfValBytes<group::Uint<T, mod>> {
+  static constexpr int value = sizeof(T) <= 4 ? 4 : (sizeof(T) <= 8 ? 8 : 16);
+};
+
+}  // namespace detail
 
 /**
  * Comparison predicate.
@@ -107,6 +126,64 @@ public:
     Cw cws[in_bits + 1];
     int4 s0;
   };
+
+  /**
+     * Compact key layout (P2RAG addition), byte offsets from the key start:
+     *
+     * - [0, 16): the party's initial seed.
+     * - Then in_bits seed correction words of 16B each, tl in the LSB as in Cw.
+     *   The last level's seed correction word is always 0 and is not stored.
+     * - Then in_bits + 1 v correction words of kValBytes each: the low bytes of the
+     *   16B buffer, with the clamped LSB (tr) cleared. Groups narrower than 16B leave
+     *   the other bytes 0, e.g., 4B for Uint<uint32_t>.
+     * - Then the in_bits tr bits, bit i in byte i / 8 at position i % 8.
+     *
+     * The key holds the same information as Key in kCompactKeyBytes instead of
+     * 32 * (in_bits + 1) + 16 bytes.
+     */
+  static constexpr int kValBytes = detail::DcfValBytes<Group>::value;
+  static constexpr size_t kCompactKeyBytes =
+      16 + 16 * static_cast<size_t>(in_bits) + kValBytes * static_cast<size_t>(in_bits + 1) + (in_bits + 7) / 8;
+
+  /**
+     * Packs a key returned by Gen() into the compact layout.
+     *
+     * @param key The party's key.
+     * @param out Output buffer of kCompactKeyBytes bytes. No alignment required.
+     */
+  __host__ __device__ static void PackKey(const Key &key, uint8_t *out) {
+    memcpy(out, &key.s0, 16);
+    uint8_t *p = out + 16;
+    uint8_t *tr = p + 16 * in_bits + kValBytes * (in_bits + 1);
+    for (int i = 0; i < (in_bits + 7) / 8; ++i) tr[i] = 0;
+    for (int i = 0; i <= in_bits; ++i) {
+      if (i < in_bits) memcpy(p + 16 * i, &key.cws[i].s, 16);
+      int4 v = key.cws[i].v;
+      if (i < in_bits && util::GetLsb(v)) tr[i / 8] |= static_cast<uint8_t>(1 << (i % 8));
+      v = util::SetLsb(v, false);
+#ifndef NDEBUG
+      uint8_t v_bytes[16];
+      memcpy(v_bytes, &v, 16);
+      for (int j = kValBytes; j < 16; ++j) assert(v_bytes[j] == 0);
+#endif
+      memcpy(p + 16 * in_bits + kValBytes * i, &v, kValBytes);
+    }
+  }
+
+  /**
+     * Evaluation method on a compact key (see PackKey()).
+     * Bit-equal with Eval() on the unpacked key.
+     *
+     * @param b Party index. False for 0 and true for 1.
+     * @param key The party's compact key. No alignment required.
+     * @param x Evaluated input.
+     * @return Output share.
+     */
+  __host__ __device__ int4 EvalCompact(bool b, const uint8_t *key, In x) {
+    int4 s0;
+    memcpy(&s0, key, 16);
+    return EvalWith(b, s0, CompactCwReader{key + 16}, x);
+  }
 
   /**
      * Key generation method.
@@ -261,13 +338,43 @@ public:
 
   // Seed + correction-words form used by the internal recursion and tests.
   __host__ __device__ int4 Eval(bool b, int4 s0, const Cw cws[], In x) {
+    return EvalWith(b, s0, ArrayCwReader{cws}, x);
+  }
+
+private:
+  // Correction-word readers for EvalWith(): the plain Cw array and the compact layout.
+  struct ArrayCwReader {
+    const Cw *cws;
+    __host__ __device__ Cw operator()(int i) const {
+      return cws[i];
+    }
+  };
+  struct CompactCwReader {
+    const uint8_t *p;  // the compact key without its 16B seed
+    __host__ __device__ Cw operator()(int i) const {
+      Cw cw;
+      if (i < in_bits) memcpy(&cw.s, p + 16 * i, 16);
+      else cw.s = {0, 0, 0, 0};
+      int4 v = {0, 0, 0, 0};
+      memcpy(&v, p + 16 * in_bits + kValBytes * i, kValBytes);
+      if (i < in_bits) {
+        const uint8_t *tr = p + 16 * in_bits + kValBytes * (in_bits + 1);
+        v = util::SetLsb(v, (tr[i / 8] >> (i % 8)) & 1);
+      }
+      cw.v = v;
+      return cw;
+    }
+  };
+
+  template <typename CwReader>
+  __host__ __device__ int4 EvalWith(bool b, int4 s0, CwReader cw_at, In x) {
     int4 s = s0;
     s = util::SetLsb(s, false);
     Group v;
     bool t = b;
 
     for (int i = 0; i < in_bits; ++i) {
-      auto cw = cws[i];
+      auto cw = cw_at(i);
 
       int4 s_cw = cw.s;
       bool tl_cw = util::GetLsb(s_cw);
@@ -318,7 +425,7 @@ public:
       }
     }
 
-    int4 v_cw_np1_buf = cws[in_bits].v;
+    int4 v_cw_np1_buf = cw_at(in_bits).v;
     assert((v_cw_np1_buf.w & 1) == 0);
     auto v_cw_np1 = Group::From(v_cw_np1_buf);
 
@@ -333,6 +440,7 @@ public:
     return v.Into();
   }
 
+public:
   void EvalAll(bool b, int4 s0, const Cw cws[], int4 ys[]) {
     assert(in_bits < sizeof(size_t) * 8);
 
