@@ -1,0 +1,165 @@
+// Per-attempt preprocessing material: the query parameters it is keyed to,
+// the byte layout of one server's material file, and the mmap reader.
+//
+// The material is a single file per server per attempt
+// (<dir>/s<party>/q<qid>a<attempt>.bin): dot-product correlations, the
+// shuffle section, every mask pool and DCF key pool of the selection levels
+// and the final stage. Every value derives from the dealer seed under the
+// p2rag-query domain, so each attempt is an independent draw.
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <string>
+
+#include "common.h"
+#include "dcf_wrap.h"
+#include "profiles.h"
+#include "transport.h"
+
+namespace p2rag {
+
+// Selection parameters of one query, resolved from the profile table.
+struct QueryParams {
+    uint32_t N = 0, k = 0;
+    int lvl_type[3] = {kLvlP1, kLvlP2, kLvlF};
+    uint32_t lvl_m[3] = {0, 0, 0};
+    uint32_t caps[3] = {0, 0, 0};
+    double eps = 3e-3, z = 3.0;
+
+    // Resolves the profile for (N, k); exits loudly when the table has no
+    // entry (the dealer and the servers must both fail, never tune).
+    static QueryParams FromProfile(uint32_t N, uint32_t k);
+    uint32_t LevelIn(uint32_t lvl) const {
+        return lvl == 0 ? N : caps[lvl - 1];
+    }
+    uint32_t F() const {
+        return caps[2];
+    }
+    int IdxBits() const {
+        return CeilLog2(N);
+    }
+    int InBits() const {
+        return kScoreBits + IdxBits();
+    }  // 34 + b
+};
+
+// Number of DCF keys per pool (provisioned).
+struct MaterialCounts {
+    size_t n_samp_keys[3] = {0, 0, 0};  // m(m-1)/2 per level
+    size_t n_cand_keys[3] = {0, 0, 0};  // P1: in-m; P2: 2(in-m); F: (in-m)m
+    size_t n_final_keys = 0;            // F(F-1)/2
+    static MaterialCounts For(const QueryParams &p);
+    size_t total_keys() const {
+        return n_samp_keys[0] + n_samp_keys[1] + n_samp_keys[2] + n_cand_keys[0] + n_cand_keys[1] +
+            n_cand_keys[2] + n_final_keys;
+    }
+};
+
+// Bytes of one stored comparison-key entry (opaque compact fss key + the
+// 4-byte high-part share of the domain mask).
+inline size_t KeyEntryBytes(int in_bits) {
+    return DcfKeyBytesW(in_bits) + 4;
+}
+
+// Pivot slots per level type: P1 = 1, P2 = 2, F = 0.
+uint32_t PivotSlots(int type);
+// Candidate keys per non-sample slot per level type.
+uint64_t CandStride(int type, uint32_t m);
+
+// Canonical index of pair (a, b) with a < b < M.
+inline size_t PairIdx(size_t a, size_t b, size_t M) {
+    return a * M - a * (a + 1) / 2 + (b - a - 1);
+}
+
+// Byte layout of one server's per-attempt material (party-dependent in the
+// shuffle section).
+struct MaterialLayout {
+    size_t off_header, off_a, off_ba, off_shuf, off_pos_masks, total;
+    size_t shuf_bytes = 0;
+    size_t off_l_piv[3] = {0, 0, 0};    // pivot-slot masks (P levels only)
+    size_t off_l_cm[3] = {0, 0, 0};     // compact-slot masks (levels >= 2)
+    size_t off_l_skeys[3] = {0, 0, 0};  // sample all-pairs keys
+    size_t off_l_ckeys[3] = {0, 0, 0};  // candidate comparison keys
+    size_t off_f_masks = 0, off_f_keys = 0;
+};
+MaterialLayout MaterialLayoutFor(const QueryParams &p, int party);
+
+// Fixed-size material header (written by the dealer, parsed by the reader).
+constexpr uint32_t kMaterialMagic = 0x5032524D;  // "P2RM"
+constexpr uint32_t kMaterialVersion = 1;
+struct MaterialHeader {
+    uint32_t magic, version, N, k, party, n_levels, b_bits, in_bits, rsv0;
+    uint32_t lvl_type[3], lvl_m[3], caps[3];
+    uint32_t rsv1[10];
+    double eps, z;
+};
+
+// mmap-backed per-attempt material with consuming cursors and used-byte
+// accounting per category.
+class MaterialFile {
+public:
+    MaterialFile() = default;
+    ~MaterialFile();
+    MaterialFile(const MaterialFile &) = delete;
+    MaterialFile &operator=(const MaterialFile &) = delete;
+
+    bool LoadFile(const std::string &path);  // false if missing
+    const QueryParams &params() const {
+        return p_;
+    }
+
+    // Raw pool views.
+    const uint64_t *a_share = nullptr;    // m words (dot product)
+    const uint64_t *ba_share = nullptr;   // N words
+    const uint64_t *shuf = nullptr;       // party-dependent block
+    const uint32_t *shuf_pi = nullptr;    // this server's permutation (N u32)
+    const uint64_t *pos_masks = nullptr;  // N (level-1 z masks, shares)
+    const uint64_t *l_piv[3] = {nullptr, nullptr, nullptr};
+    const uint64_t *l_cm[3] = {nullptr, nullptr, nullptr};
+    const uint64_t *f_masks = nullptr;
+    const uint8_t *l_skeys(int lvl) const {
+        return base_ + lay_.off_l_skeys[lvl];
+    }
+    const uint8_t *l_ckeys(int lvl) const {
+        return base_ + lay_.off_l_ckeys[lvl];
+    }
+    const uint8_t *f_keys() const {
+        return base_ + lay_.off_f_keys;
+    }
+    const MaterialLayout &layout() const {
+        return lay_;
+    }
+
+    // Used-byte accounting: call Consume* once per item actually touched.
+    void ConsumeKeys(size_t n) {
+        used_bytes_ += n * KeyEntryBytes(p_.InBits());
+    }
+    void ConsumeMasks(size_t n) {
+        used_bytes_ += n * 8;
+    }
+    void ConsumeShuf() {
+        used_bytes_ += lay_.shuf_bytes;
+    }
+    void ConsumeDot() {
+        used_bytes_ += (size_t)p_.N * 8 + (size_t)kEmbdim * 8;
+    }
+    size_t provisioned_bytes() const {
+        return lay_.total;
+    }
+    size_t used_bytes() const {
+        return used_bytes_;
+    }
+
+private:
+    uint8_t *base_ = nullptr;
+    size_t map_len_ = 0;
+    int fd_ = -1;
+    QueryParams p_{};
+    MaterialLayout lay_{};
+    size_t used_bytes_ = 0;
+};
+
+}  // namespace p2rag

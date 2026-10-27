@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Summarize the retrieval-regime latency matrix (matrix_r1.csv).
+"""Summarize the latency matrix (results/matrix.csv).
 
-Reports, per (N, k, variant, RTT): P50/P95 e2e (max-party per query),
-per-level wall means, rounds, online bytes per party, DCF evals, provisioned
-and used MB; and a side-by-side with the frozen nested-final-stage design
-(matrix_d4.csv) at the overlapping points (k 16/1024, 36 threads).
+Reports, per (N, k, RTT): P50/P95 e2e (max-party per query), per-level
+wall means, rounds, online bytes per party, DCF evals, provisioned and
+used MB.
 """
 import csv
 import math
@@ -41,7 +40,6 @@ def by_query(rows):
         r = meta[key]
         rec = {
             "N": int(r["N"]), "k": int(r["k"]),
-            "variant": int(r.get("variant") or 0),
             "delay": float(r["delay_ms"]), "tag": key,
             "verify": min(int(p["verify_ok"]) for p in pr.values()),
             "rounds": max(int(p["rounds_total"]) for p in pr.values()),
@@ -52,41 +50,37 @@ def by_query(rows):
             "e2e": max(float(p["e2e_ms"]) for p in pr.values()),
         }
         for f, name in (("dot_wall_ms", "dot"), ("shuffle_wall_ms", "shuf"),
-                        ("stage1_wall_ms", "lvl1"), ("stage2_wall_ms", "lvl2"),
-                        ("staget_wall_ms", "lvl3"), ("final_wall_ms", "final")):
+                        ("level1_wall_ms", "lvl1"), ("level2_wall_ms", "lvl2"),
+                        ("level3_wall_ms", "lvl3"), ("final_wall_ms", "final")):
             rec[name] = max(float(p.get(f) or 0) for p in pr.values())
         rec["bytes"] = sum(int(p.get(b) or 0) for p in pr.values() for b in
-                           ("bytes_dot", "bytes_shuffle", "bytes_stage1",
-                            "bytes_stage2", "bytes_staget", "bytes_final")
+                           ("bytes_dot", "bytes_shuffle", "bytes_level1",
+                            "bytes_level2", "bytes_level3", "bytes_final")
                            ) / 2.0 / 2**20
         recs.append(rec)
     return recs
 
 
 def main():
-    new = by_query(load(sys.argv[1]))
-    base = by_query(load(sys.argv[2])) if len(sys.argv) > 2 else []
+    recs = by_query(load(sys.argv[1]))
 
-    def agg(recs, **sel):
+    def agg(rows):
         out = defaultdict(list)
-        for r in recs:
-            if any(r[k] != v for k, v in sel.items()):
-                continue
-            out[(r["N"], r["k"], r["variant"] if "variant" in r else 0,
-                 r["delay"])].append(r)
+        for r in rows:
+            out[(r["N"], r["k"], r["delay"])].append(r)
         return out
 
-    bad = [r for r in new if not r["verify"]]
-    print("verify failures: %d / %d queries" % (len(bad), len(new)))
-    groups = agg(new)
-    print("\nN,k,var,RTT,P50,P95,mean,lvl1,lvl2,lvl3,final,rounds,evals,"
+    bad = [r for r in recs if not r["verify"]]
+    print("verify failures: %d / %d queries" % (len(bad), len(recs)))
+    groups = agg(recs)
+    print("\nN,k,RTT,P50,P95,mean,lvl1,lvl2,lvl3,final,rounds,evals,"
           "MiB_online,provMB,usedMB,qwall")
     for key in sorted(groups):
         rs = groups[key]
         e2e = [r["e2e"] for r in rs]
-        print("%d,%d,%d,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%d,%d,%.2f,"
+        print("%d,%d,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%d,%d,%.2f,"
               "%.0f,%.0f,%.0f" % (
-                  key[0], key[1], key[2], key[3], quant(e2e, .5),
+                  key[0], key[1], key[2], quant(e2e, .5),
                   quant(e2e, .95), sum(e2e) / len(e2e),
                   sum(r["lvl1"] for r in rs) / len(rs),
                   sum(r["lvl2"] for r in rs) / len(rs),
@@ -97,28 +91,6 @@ def main():
                   sum(r["prov"] for r in rs) / len(rs),
                   sum(r["used"] for r in rs) / len(rs),
                   sum(r["q_wall"] for r in rs) / len(rs)))
-
-    if base:
-        print("\nside-by-side with the nested-final-stage baseline "
-              "(k in {16,1024}, 36 threads): P50 ratio baseline/new")
-        bmap = defaultdict(list)
-        for r in base:
-            if r["k"] not in (16, 1024):
-                continue
-            bmap[(r["N"], r["k"], r["delay"])].append(r["e2e"])
-        for key in sorted(groups):
-            if key[1] not in (16, 1024):
-                continue
-            rs = groups[key]
-            e2e = [r["e2e"] for r in rs]
-            bl = bmap.get((key[0], key[1], key[3]))
-            if not bl:
-                continue
-            b50 = quant(bl, .5)
-            n50 = quant(e2e, .5)
-            print("N=%d k=%d v%d RTT=%.1f: baseline %.0f ms, new %.0f ms, "
-                  "ratio %.2fx" % (key[0], key[1], key[2], key[3], b50, n50,
-                                  b50 / n50 if n50 else 0))
 
 
 if __name__ == "__main__":

@@ -1,19 +1,20 @@
-// Trusted dealer: setup and per-query material generation.
+// Trusted dealer: corpus setup and per-attempt material generation.
 
 #include "dealer.h"
 
 #include <fcntl.h>
+#include <omp.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <algorithm>
 #include <numeric>
+#include <random>
 
-#include "dcf_wrap.h"
 #include "prng.h"
 
 namespace p2rag {
@@ -21,413 +22,563 @@ namespace p2rag {
 namespace {
 
 constexpr uint32_t kMetaMagic = 0x4d455450;  // "PTFM"
+// Domain label "p2rag-query": per-query material keys derive from it, so
+// two queries (or two attempts of one query) never share masks or
+// permutations.
+constexpr uint32_t kQueryDomain = 0x50325251;  // "P2RQ"
+// Words per shuffled element: composite key, index, K0, K1.
+constexpr size_t kElemWords = 4;
 
-// One query in flight: [a] shares (needed for the shared [Ba] sweep) and
-// the two material buffers.
-struct QueryGen {
-  std::vector<uint64_t> a0, a1;  // m words each
-  std::vector<uint64_t> a;       // true a
-  std::vector<uint64_t> ba0, ba1;  // N words each, filled by the sweep
-  std::vector<uint8_t> mat[2];
-};
-
-void GenA(const uint8_t key_q[16], uint32_t m, QueryGen* g) {
-  g->a0.resize(m);
-  g->a1.resize(m);
-  g->a.resize(m);
-  PrfStream prf(key_q);
-  prf.Bytes(0, (uint64_t)m * 8, (uint8_t*)g->a0.data());
-  prf.Bytes((uint64_t)m * 8, (uint64_t)m * 8, (uint8_t*)g->a1.data());
-  for (uint32_t t = 0; t < m; t++) g->a[t] = g->a0[t] + g->a1[t];
+inline uint64_t DomMask(int in_bits) {
+    return in_bits >= 63 ? ~0ull : ((1ull << (in_bits + 1)) - 1);
 }
 
-// One sweep over the regenerated B fills [Ba] for all queries at once.
-void BaSweep(const SetupMeta& meta, QueryGen* qs, size_t Q) {
-  uint32_t N = meta.par.N, m = meta.par.m;
-  for (size_t q = 0; q < Q; q++) {
-    qs[q].ba0.assign(N, 0);
-    qs[q].ba1.assign(N, 0);
-  }
+// Slot mask of level lvl: level 1's slots are the shuffled positions
+// (position masks); later levels use their compact-slot masks.
+inline const uint64_t &SlotMask(
+    const std::vector<uint64_t> *lc, const std::vector<uint64_t> &pos, int lvl, uint32_t i) {
+    return lvl == 0 ? pos[i] : lc[lvl][i];
+}
+
+void GenKeyPairs(uint8_t *k0s, uint8_t *k1s, size_t base, size_t n, const uint64_t *rho,
+    const uint8_t pool_seed[16], int in_bits) {
+    // Generates keys [base, base+n) into k0s/k1s (n * KeyEntryBytes each),
+    // using stream offsets keyed by the absolute index so any chunking is
+    // deterministic.
+    const size_t ke = KeyEntryBytes(in_bits);
+    const uint64_t mask_dom = DomMask(in_bits);
+    const uint64_t mask_low = (1ull << in_bits) - 1;
 #pragma omp parallel
-  {
-    std::vector<uint64_t> lb0(m), lb1(m);
-    PrfStream s0(meta.seed_b0), s1(meta.seed_b1);
+    {
+        PrfStream prf(pool_seed);
 #pragma omp for schedule(static)
-    for (int64_t j = 0; j < (int64_t)N; j++) {
-      s0.Bytes((uint64_t)j * m * 8, m * 8, (uint8_t*)lb0.data());
-      s1.Bytes((uint64_t)j * m * 8, m * 8, (uint8_t*)lb1.data());
-      for (size_t q = 0; q < Q; q++) {
-        const uint64_t* a = qs[q].a.data();
-        uint64_t acc0 = 0, acc1 = 0;
-        for (uint32_t t = 0; t < m; t++) {
-          acc0 += lb0[t] * a[t];
-          acc1 += lb1[t] * a[t];
+        for (int64_t i = 0; i < (int64_t)n; i++) {
+            uint8_t seeds[32];
+            prf.Bytes((uint64_t)(base + (size_t)i) * 32, 32, seeds);
+            uint64_t r = rho[base + (size_t)i] & mask_dom;
+            uint32_t rhoH = (uint32_t)(r >> in_bits);
+            uint64_t rhoL = r & mask_low;
+            uint32_t beta = rhoH ? 0xffffffffu : 1u;
+            uint8_t *k0 = k0s + (size_t)i * ke;
+            uint8_t *k1 = k1s + (size_t)i * ke;
+            DcfGenW(in_bits, rhoL, beta, (const uint8_t (*)[16])seeds, k0, k1);
+            uint32_t h0;
+            memcpy(&h0, seeds + 16, 4);
+            memcpy(k0 + DcfKeyBytesW(in_bits), &h0, 4);
+            uint32_t h1 = rhoH - h0;
+            memcpy(k1 + DcfKeyBytesW(in_bits), &h1, 4);
         }
-        qs[q].ba0[j] = acc0;
-        qs[q].ba1[j] = acc1;
-      }
     }
-  }
 }
 
-// Fills both servers' material for one query (assumes [a] and [Ba] ready).
-void GenQueryMaterial(const SetupMeta& meta, const Params& par,
-                      const uint8_t key_q[16], QueryGen* g) {
-  size_t N = par.N, m = par.m, W = par.words();
-  MaterialCounts c = MaterialCounts::For(par);
-  MatWriter w0(par, c), w1(par, c);
-  w0.Begin(&g->mat[0]);
-  w1.Begin(&g->mat[1]);
-  w0.SetPrgState(meta.prg_state);
-  w1.SetPrgState(meta.prg_state);
-
-  PrfStream prf(key_q);
-  uint64_t off = 4ull * m * 8;  // [a] randomness came from the same stream
-  auto Next = [&](void* dst, size_t len) {
-    prf.Bytes(off, len, (uint8_t*)dst);
-    off += len;
-  };
-
-  for (uint32_t t = 0; t < m; t++) {
-    w0.a()[t] = g->a0[t];
-    w1.a()[t] = g->a1[t];
-  }
-  memcpy(w0.ba(), g->ba0.data(), N * 8);
-  memcpy(w1.ba(), g->ba1.data(), N * 8);
-
-  // Bit-sliced Beaver triples: tA, tB uniform; tC = tA & tB; party 0 holds
-  // uniform shares, party 1 the XOR complements. Randomness per gate:
-  // tA (W), tB (W), party-0 shares (3W).
-  std::vector<uint64_t> r5(5 * W);
-  auto GenTriple = [&](TripleView* t0, TripleView* t1) {
-    Next(r5.data(), 5 * W * 8);
-    uint64_t* a0w = const_cast<uint64_t*>(t0->t[0]);
-    uint64_t* a1w = const_cast<uint64_t*>(t1->t[0]);
-    uint64_t* b0w = const_cast<uint64_t*>(t0->t[1]);
-    uint64_t* b1w = const_cast<uint64_t*>(t1->t[1]);
-    uint64_t* c0w = const_cast<uint64_t*>(t0->t[2]);
-    uint64_t* c1w = const_cast<uint64_t*>(t1->t[2]);
-    for (size_t w = 0; w < W; w++) {
-      uint64_t ta = r5[w], tb = r5[W + w];
-      uint64_t tc = ta & tb;
-      a0w[w] = r5[2 * W + w];
-      a1w[w] = ta ^ r5[2 * W + w];
-      b0w[w] = r5[3 * W + w];
-      b1w[w] = tb ^ r5[3 * W + w];
-      c0w[w] = r5[4 * W + w];
-      c1w[w] = tc ^ r5[4 * W + w];
+// Streaming pool writer: chunked generation + immediate pwrite so peak RAM
+// stays at two chunk buffers regardless of pool size.
+void WriteKeyPool(int fd0, int fd1, size_t off0, size_t n, const uint64_t *rho,
+    const uint8_t pool_seed[16], size_t *peak_bytes, int in_bits) {
+    constexpr size_t kChunk = 1 << 16;
+    const size_t ke = KeyEntryBytes(in_bits);
+    // Buffers sized to the smaller of the chunk and the pool: std::vector
+    // zero-initializes, and a fixed 64K-key chunk is ~200 MB at the wide
+    // key sizes, which dwarfed small-N dealer passes.
+    const size_t cap = std::min(kChunk, n);
+    if (cap == 0) return;
+    std::vector<uint8_t> c0(cap * ke), c1(cap * ke);
+    *peak_bytes = std::max(*peak_bytes, 2 * c0.size());
+    for (size_t base = 0; base < n; base += kChunk) {
+        size_t cnt = std::min(kChunk, n - base);
+        GenKeyPairs(c0.data(), c1.data(), base, cnt, rho, pool_seed, in_bits);
+        ssize_t rc;
+        rc = pwrite(fd0, c0.data(), cnt * ke, (off_t)(off0 + base * ke));
+        rc = pwrite(fd1, c1.data(), cnt * ke, (off_t)(off0 + base * ke));
+        (void)rc;
     }
-  };
-  for (size_t i = 0; i < c.n_a2b; i++) {
-    TripleView t0 = w0.NewA2b(), t1 = w1.NewA2b();
-    GenTriple(&t0, &t1);
-  }
-  for (size_t i = 0; i < c.n_search; i++) {
-    TripleView t0 = w0.NewSearch(), t1 = w1.NewSearch();
-    GenTriple(&t0, &t1);
-  }
+}
 
-  // daBits: value r (bit j of doc j), <r> as words and [r] in Z_{2^32}.
-  {
-    std::vector<uint64_t> rv(W), rb0(W);
-    std::vector<uint32_t> ra0(N);
-    for (size_t i = 0; i < c.n_dabit; i++) {
-      DabitView d0 = w0.NewDabit();
-      DabitView d1 = w1.NewDabit();
-      Next(rv.data(), W * 8);
-      Next(rb0.data(), W * 8);
-      Next(ra0.data(), N * 4);
-      uint64_t* b0w = const_cast<uint64_t*>(d0.r_bool);
-      uint64_t* b1w = const_cast<uint64_t*>(d1.r_bool);
-      uint32_t* a0w = const_cast<uint32_t*>(d0.r_arith);
-      uint32_t* a1w = const_cast<uint32_t*>(d1.r_arith);
-      for (size_t w = 0; w < W; w++) {
-        b0w[w] = rb0[w];
-        b1w[w] = rv[w] ^ rb0[w];
-      }
-      for (size_t j = 0; j < N; j++) {
-        uint32_t rbit = (uint32_t)((rv[j >> 6] >> (j & 63)) & 1ull);
-        a0w[j] = ra0[j];
-        a1w[j] = rbit - ra0[j];
-      }
-    }
-  }
-
-  // DCF keys for the two-sided interval-containment comparison
-  // (spec, round C): b = g_B - g_A + w with g_T = 1{x < T} (the fss DCF's
-  // native lt predicate, beta = 1), A = (k + r_c) mod 2^32,
-  // B = (2^31 + r_c) mod 2^32, and w = [A > B]. The arc [A, B) has length
-  // 2^31 - k < 2^32 and its membership is exactly 1{c >= k} for every mask
-  // r_c; the lt form has no degenerate threshold (alpha = 0 is simply
-  // "never"), so w = [A > B] suffices.
-  EnsureDcfInit(meta);
-  {
-    uint8_t seeds[2][16];
-    for (size_t i = 0; i < c.n_dcf; i++) {
-      DcfView d0 = w0.NewDcf();
-      DcfView d1 = w1.NewDcf();
-      uint32_t rc = 0, rc0 = 0, w = 0, w0 = 0;
-      Next(&rc, 4);
-      Next(&rc0, 4);
-      const uint32_t A = (uint32_t)(par.k + rc);
-      const uint32_t B = (uint32_t)(0x80000000u + rc);
-      w = A > B ? 1u : 0u;
-      Next(&w0, 1);
-      w0 &= 1u;
-      const uint32_t alphas[2] = {A, B};
-      for (int keyi = 0; keyi < 2; keyi++) {
-        Next(seeds, 32);
-        uint8_t k0[kDcfKeyLen], k1[kDcfKeyLen];
-        DcfGen32(alphas[keyi], seeds, k0, k1);
-        memcpy(const_cast<uint8_t*>(d0.key[keyi]), k0, kDcfKeyLen);
-        memcpy(const_cast<uint8_t*>(d1.key[keyi]), k1, kDcfKeyLen);
-      }
-      *(const_cast<uint32_t*>(d0.rc_share)) = rc0;
-      *(const_cast<uint32_t*>(d1.rc_share)) = rc - rc0;
-      *(const_cast<uint8_t*>(d0.w_share)) = (uint8_t)w0;
-      *(const_cast<uint8_t*>(d1.w_share)) = (uint8_t)(w ^ w0);
-    }
-  }
-
-  // Scalar-vector triples: scalar alpha (bit), vectors gamma (2 per set),
-  // products alpha & gamma. Randomness: alpha val, alpha share0, then per
-  // vector: value, share0, product share0.
-  {
-    uint64_t hdr[2];
-    std::vector<uint64_t> r3(3 * W);
-    for (size_t i = 0; i < c.n_sv; i++) {
-      SvView s0v = w0.NewSv();
-      SvView s1v = w1.NewSv();
-      Next(hdr, 16);
-      uint64_t alpha = hdr[0] & 1ull;
-      uint64_t alpha0 = hdr[1] & 1ull;
-      w0.SetSvAlpha(s0v, alpha0);
-      w1.SetSvAlpha(s1v, alpha ^ alpha0);
-      uint64_t am = (uint64_t)0 - alpha;
-      for (int vec = 0; vec < 2; vec++) {
-        Next(r3.data(), 3 * W * 8);
-        uint64_t* g0w = const_cast<uint64_t*>(s0v.g[vec]);
-        uint64_t* g1w = const_cast<uint64_t*>(s1v.g[vec]);
-        uint64_t* p0w = const_cast<uint64_t*>(s0v.prod[vec]);
-        uint64_t* p1w = const_cast<uint64_t*>(s1v.prod[vec]);
-        for (size_t w = 0; w < W; w++) {
-          uint64_t gv = r3[w];
-          uint64_t g0 = r3[W + w];
-          uint64_t prod0 = r3[2 * W + w];
-          g0w[w] = g0;
-          g1w[w] = gv ^ g0;
-          p0w[w] = prod0;
-          p1w[w] = (am & gv) ^ prod0;
+void PwriteAll(int fd, const void *buf, size_t len, size_t off) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t rc = pwrite(fd, p + done, len - done, (off_t)(off + done));
+        if (rc <= 0) {
+            fprintf(stderr, "pwrite failed: %s\n", strerror(errno));
+            exit(1);
         }
-      }
+        done += (size_t)rc;
     }
-  }
-
-  w0.Finish();
-  w1.Finish();
 }
 
-// Generates material for a batch of queries. Optionally writes files.
-void GenerateQueries(const SetupMeta& meta, const Params& par,
-                     const uint8_t seed[16], const uint32_t* qids, size_t nq,
-                     const std::string* dir, QueryGen* gs) {
-  uint8_t key_q[16];
-  for (size_t q = 0; q < nq; q++) {
-    PrfStream::DeriveKey(seed, 0x40000000u + qids[q], key_q);
-    GenA(key_q, par.m, &gs[q]);
-  }
-  BaSweep(meta, gs, nq);
-  for (size_t q = 0; q < nq; q++) {
-    PrfStream::DeriveKey(seed, 0x40000000u + qids[q], key_q);
-    GenQueryMaterial(meta, par, key_q, &gs[q]);
-    if (dir != nullptr) {
-      char path[512];
-      snprintf(path, sizeof(path), "%s/s0/q%u.bin", dir->c_str(), qids[q]);
-      WriteFileBytes(path, gs[q].mat[0].data(), gs[q].mat[0].size());
-      snprintf(path, sizeof(path), "%s/s1/q%u.bin", dir->c_str(), qids[q]);
-      WriteFileBytes(path, gs[q].mat[1].data(), gs[q].mat[1].size());
+void RandPerm(uint32_t n, const uint8_t seed[16], std::vector<uint32_t> *pi) {
+    uint8_t sd[16];
+    PrfStream(seed).Bytes(0, 16, sd);
+    uint64_t sd64[2];
+    memcpy(sd64, sd, 16);
+    std::mt19937_64 rng(sd64[0] ^ (sd64[1] << 21));
+    pi->resize(n);
+    std::iota(pi->begin(), pi->end(), 0u);
+    for (uint32_t i = n; i > 1; i--) {
+        uint32_t j = (uint32_t)(rng() % i);
+        std::swap((*pi)[i - 1], (*pi)[j]);
     }
-  }
 }
 
-void WriteMeta(const std::string& dir, const SetupMeta& meta) {
-  std::vector<uint8_t> buf(4 + 4 + 4 + 4 + 16 + 16 + 16 + 64);
-  uint32_t magic = kMetaMagic;
-  memcpy(buf.data(), &magic, 4);
-  memcpy(buf.data() + 4, &meta.par.N, 4);
-  memcpy(buf.data() + 8, &meta.par.m, 4);
-  memcpy(buf.data() + 12, &meta.ties, 4);
-  memcpy(buf.data() + 16, meta.seed_x, 16);
-  memcpy(buf.data() + 32, meta.seed_b0, 16);
-  memcpy(buf.data() + 48, meta.seed_b1, 16);
-  memcpy(buf.data() + 64, meta.prg_state, 64);
-  WriteFileBytes(dir + "/meta.bin", buf.data(), buf.size());
+// Uniform masks over Z_{2^(in_bits+1)}.
+void MaskPool(
+    const uint8_t seed[16], uint32_t label, size_t n, int in_bits, std::vector<uint64_t> *vals) {
+    uint8_t sub[16];
+    PrfStream::DeriveKey(seed, label, sub);
+    vals->resize(n);
+    if (n > 0) PrfStream(sub).Bytes(0, n * 8, (uint8_t *)vals->data());
+    const uint64_t mask = DomMask(in_bits);
+    for (auto &v : *vals) v &= mask;
+}
+
+void WriteMeta(const std::string &dir, const SetupMeta &meta) {
+    std::vector<uint8_t> buf(4 + 4 + 4 + 4 + 16 + 16 + 16 + 64);
+    uint32_t magic = kMetaMagic;
+    memcpy(buf.data(), &magic, 4);
+    memcpy(buf.data() + 4, &meta.par.N, 4);
+    memcpy(buf.data() + 8, &meta.par.m, 4);
+    memcpy(buf.data() + 12, &meta.ties, 4);
+    memcpy(buf.data() + 16, meta.seed_x, 16);
+    memcpy(buf.data() + 32, meta.seed_b0, 16);
+    memcpy(buf.data() + 48, meta.seed_b1, 16);
+    memcpy(buf.data() + 64, meta.prg_state, 64);
+    WriteFileBytes(dir + "/meta.bin", buf.data(), buf.size());
+}
+
+const uint64_t *MapRo(const std::string &path, size_t expect, int *fd) {
+    *fd = open(path.c_str(), O_RDONLY);
+    if (*fd < 0) {
+        fprintf(stderr, "cannot open %s\n", path.c_str());
+        exit(1);
+    }
+    void *p = mmap(nullptr, expect, PROT_READ, MAP_PRIVATE, *fd, 0);
+    if (p == MAP_FAILED) {
+        fprintf(stderr, "cannot mmap %s\n", path.c_str());
+        exit(1);
+    }
+    return (const uint64_t *)p;
 }
 
 }  // namespace
 
-void EnsureDcfInit(const SetupMeta& meta) {
-  static bool done = false;
-  if (!done) {
-    // meta.prg_state is 64 bytes = 4 AES-128 keys for the DCF PRG.
-    DcfInit(reinterpret_cast<const uint8_t(*)[16]>(meta.prg_state));
-    done = true;
-  }
+void EnsureDcfInit(const SetupMeta &meta) {
+    static bool done = false;
+    if (!done) {
+        // meta.prg_state is 64 bytes = 4 AES-128 keys for the DCF PRG.
+        DcfInit(reinterpret_cast<const uint8_t (*)[16]>(meta.prg_state));
+        done = true;
+    }
 }
 
-
-SetupMeta LoadSetupMeta(const std::string& dir) {
-  std::string data = ReadFileBytes(dir + "/meta.bin", 4096);
-  SetupMeta meta;
-  uint32_t magic = 0;
-  memcpy(&magic, data.data(), 4);
-  if (magic != kMetaMagic) {
-    fprintf(stderr, "bad setup meta magic in %s\n", dir.c_str());
-    exit(1);
-  }
-  memcpy(&meta.par.N, data.data() + 4, 4);
-  memcpy(&meta.par.m, data.data() + 8, 4);
-  memcpy(&meta.ties, data.data() + 12, 4);
-  memcpy(meta.seed_x, data.data() + 16, 16);
-  memcpy(meta.seed_b0, data.data() + 32, 16);
-  memcpy(meta.seed_b1, data.data() + 48, 16);
-  memcpy(meta.prg_state, data.data() + 64, 64);
-  return meta;
+SetupMeta LoadSetupMeta(const std::string &dir) {
+    std::string data = ReadFileBytes(dir + "/meta.bin", 4096);
+    SetupMeta meta;
+    uint32_t magic = 0;
+    memcpy(&magic, data.data(), 4);
+    if (magic != kMetaMagic) {
+        fprintf(stderr, "bad setup meta magic in %s\n", dir.c_str());
+        exit(1);
+    }
+    memcpy(&meta.par.N, data.data() + 4, 4);
+    memcpy(&meta.par.m, data.data() + 8, 4);
+    memcpy(&meta.ties, data.data() + 12, 4);
+    memcpy(meta.seed_x, data.data() + 16, 16);
+    memcpy(meta.seed_b0, data.data() + 32, 16);
+    memcpy(meta.seed_b1, data.data() + 48, 16);
+    memcpy(meta.prg_state, data.data() + 64, 64);
+    return meta;
 }
 
-void DealerSetup(const std::string& dir, uint32_t N, uint32_t m, int ties,
-                 const uint8_t seed[16]) {
-  if (ties && N < 64) {
-    fprintf(stderr, "tie mode needs N >= 64\n");
-    exit(1);
-  }
-  mkdir(dir.c_str(), 0755);
-  mkdir((dir + "/s0").c_str(), 0755);
-  mkdir((dir + "/s1").c_str(), 0755);
-  SetupMeta meta;
-  meta.par.N = N;
-  meta.par.m = m;
-  meta.ties = (uint32_t)ties;
-  PrfStream::DeriveKey(seed, 1, meta.seed_x);
-  PrfStream::DeriveKey(seed, 2, meta.seed_b0);
-  PrfStream::DeriveKey(seed, 3, meta.seed_b1);
-  uint8_t prg_seed[16];
-  PrfStream::DeriveKey(seed, 4, prg_seed);
-  PrfStream(prg_seed).Bytes(0, 64, meta.prg_state);
-  WriteMeta(dir, meta);
+void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, const uint8_t seed[16]) {
+    if (ties && N < 64) {
+        fprintf(stderr, "tie mode needs N >= 64\n");
+        exit(1);
+    }
+    mkdir(dir.c_str(), 0755);
+    mkdir((dir + "/s0").c_str(), 0755);
+    mkdir((dir + "/s1").c_str(), 0755);
+    SetupMeta meta;
+    meta.par.N = N;
+    meta.par.m = m;
+    meta.ties = (uint32_t)ties;
+    PrfStream::DeriveKey(seed, 1, meta.seed_x);
+    PrfStream::DeriveKey(seed, 2, meta.seed_b0);
+    PrfStream::DeriveKey(seed, 3, meta.seed_b1);
+    uint8_t prg_seed[16];
+    PrfStream::DeriveKey(seed, 4, prg_seed);
+    PrfStream(prg_seed).Bytes(0, 64, meta.prg_state);
+    WriteMeta(dir, meta);
 
-  // Delta payload keys: K_j random 128-bit, additively shared.
-  {
-    std::vector<uint64_t> k0((size_t)N * 2), k1((size_t)N * 2);
+    // Payload keys: K_j random 128-bit, additively shared.
     {
-      uint8_t kseed[16];
-      PrfStream::DeriveKey(seed, 7, kseed);
-      std::vector<uint64_t> kv((size_t)N * 2);
-      PrfStream(kseed).Bytes(0, (size_t)N * 2 * 8, (uint8_t*)kv.data());
-      std::vector<uint64_t> r((size_t)N * 2);
-      PrfStream::DeriveKey(seed, 8, kseed);
-      PrfStream(kseed).Bytes(0, (size_t)N * 2 * 8, (uint8_t*)r.data());
-      for (size_t i = 0; i < (size_t)N * 2; i++) {
-        k0[i] = r[i];
-        k1[i] = kv[i] - r[i];
-      }
+        std::vector<uint64_t> k0((size_t)N * 2), k1((size_t)N * 2);
+        {
+            uint8_t kseed[16];
+            PrfStream::DeriveKey(seed, 7, kseed);
+            std::vector<uint64_t> kv((size_t)N * 2);
+            PrfStream(kseed).Bytes(0, (size_t)N * 2 * 8, (uint8_t *)kv.data());
+            std::vector<uint64_t> r((size_t)N * 2);
+            PrfStream::DeriveKey(seed, 8, kseed);
+            PrfStream(kseed).Bytes(0, (size_t)N * 2 * 8, (uint8_t *)r.data());
+            for (size_t i = 0; i < (size_t)N * 2; i++) {
+                k0[i] = r[i];
+                k1[i] = kv[i] - r[i];
+            }
+        }
+        WriteFileBytes(dir + "/s0/K.bin", k0.data(), (size_t)N * 16);
+        WriteFileBytes(dir + "/s1/K.bin", k1.data(), (size_t)N * 16);
     }
-    WriteFileBytes(dir + "/s0/K.bin", k0.data(), (size_t)N * 16);
-    WriteFileBytes(dir + "/s1/K.bin", k1.data(), (size_t)N * 16);
-  }
-  const char* names[5] = {"/X.bin", "/s0/E.bin", "/s1/E.bin", "/s0/B.bin",
-                          "/s1/B.bin"};
-  int fds[5];
-  for (int i = 0; i < 5; i++) {
-    std::string p = dir + names[i];
-    fds[i] = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fds[i] < 0) {
-      fprintf(stderr, "cannot create %s\n", p.c_str());
-      exit(1);
+    const char *names[5] = {"/X.bin", "/s0/E.bin", "/s1/E.bin", "/s0/B.bin", "/s1/B.bin"};
+    int fds[5];
+    for (int i = 0; i < 5; i++) {
+        std::string p = dir + names[i];
+        fds[i] = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fds[i] < 0) {
+            fprintf(stderr, "cannot create %s\n", p.c_str());
+            exit(1);
+        }
     }
-  }
-  // Tie modes: 1 = N/64 distinct (cyclic), 2 = N/16 distinct (cyclic),
-  // 3 = every value exactly twice (pairs, doc = j/2).
-  uint32_t group = ties == 3 ? (N + 1) / 2
-                   : ties == 2 ? N / 16
-                               : N / 64;
-  size_t rows_per_chunk = 128;
+    // Tie modes: 1 = N/64 distinct (cyclic), 2 = N/16 distinct (cyclic),
+    // 3 = every value exactly twice (pairs, doc = j/2).
+    uint32_t group = ties == 3 ? (N + 1) / 2 : ties == 2 ? N / 16 : N / 64;
+    size_t rows_per_chunk = 128;
 #pragma omp parallel
-  {
-    std::vector<uint64_t> x((size_t)rows_per_chunk * m),
-        b0((size_t)rows_per_chunk * m), b1((size_t)rows_per_chunk * m),
-        e((size_t)rows_per_chunk * m);
-    uint8_t rk[16];
-    PrfStream s0(meta.seed_b0), s1(meta.seed_b1);
+    {
+        std::vector<uint64_t> x((size_t)rows_per_chunk * m), b0((size_t)rows_per_chunk * m),
+            b1((size_t)rows_per_chunk * m), e((size_t)rows_per_chunk * m);
+        uint8_t rk[16];
+        PrfStream s0(meta.seed_b0), s1(meta.seed_b1);
 #pragma omp for schedule(static)
-    for (int64_t chunk = 0;
-         chunk < (int64_t)((N + rows_per_chunk - 1) / rows_per_chunk);
-         chunk++) {
-      size_t r0 = (size_t)chunk * rows_per_chunk;
-      size_t nr = std::min<size_t>(rows_per_chunk, N - r0);
-      size_t words = nr * m;
-      s0.Bytes((uint64_t)r0 * m * 8, words * 8, (uint8_t*)b0.data());
-      s1.Bytes((uint64_t)r0 * m * 8, words * 8, (uint8_t*)b1.data());
-      for (size_t j = 0; j < nr; j++) {
-        uint32_t doc = ties == 0 ? (uint32_t)(r0 + j)
-                       : ties == 3 ? (uint32_t)((r0 + j) / 2)
-                                   : (uint32_t)((r0 + j) % group);
-        PrfStream::DeriveKey(meta.seed_x, doc, rk);
-        GenQueryFixed(rk, m, &x[j * m]);
-        for (uint32_t t = 0; t < m; t++)
-          e[j * m + t] = x[j * m + t] - b0[j * m + t] - b1[j * m + t];
-      }
-      // pwrite at absolute offsets: threads write disjoint ranges, no
-      // ordering hazard.
-      ssize_t rc;
-      rc = pwrite(fds[0], x.data(), words * 8, (off_t)(r0 * m * 8));
-      rc = pwrite(fds[1], e.data(), words * 8, (off_t)(r0 * m * 8));
-      rc = pwrite(fds[2], e.data(), words * 8, (off_t)(r0 * m * 8));
-      rc = pwrite(fds[3], b0.data(), words * 8, (off_t)(r0 * m * 8));
-      rc = pwrite(fds[4], b1.data(), words * 8, (off_t)(r0 * m * 8));
-      (void)rc;
+        for (int64_t chunk = 0; chunk < (int64_t)((N + rows_per_chunk - 1) / rows_per_chunk);
+            chunk++) {
+            size_t r0 = (size_t)chunk * rows_per_chunk;
+            size_t nr = std::min<size_t>(rows_per_chunk, N - r0);
+            size_t words = nr * m;
+            s0.Bytes((uint64_t)r0 * m * 8, words * 8, (uint8_t *)b0.data());
+            s1.Bytes((uint64_t)r0 * m * 8, words * 8, (uint8_t *)b1.data());
+            for (size_t j = 0; j < nr; j++) {
+                uint32_t doc = ties == 0 ? (uint32_t)(r0 + j)
+                    : ties == 3          ? (uint32_t)((r0 + j) / 2)
+                                         : (uint32_t)((r0 + j) % group);
+                PrfStream::DeriveKey(meta.seed_x, doc, rk);
+                GenQueryFixed(rk, m, &x[j * m]);
+                for (uint32_t t = 0; t < m; t++)
+                    e[j * m + t] = x[j * m + t] - b0[j * m + t] - b1[j * m + t];
+            }
+            // pwrite at absolute offsets: threads write disjoint ranges, no
+            // ordering hazard.
+            ssize_t rc;
+            rc = pwrite(fds[0], x.data(), words * 8, (off_t)(r0 * m * 8));
+            rc = pwrite(fds[1], e.data(), words * 8, (off_t)(r0 * m * 8));
+            rc = pwrite(fds[2], e.data(), words * 8, (off_t)(r0 * m * 8));
+            rc = pwrite(fds[3], b0.data(), words * 8, (off_t)(r0 * m * 8));
+            rc = pwrite(fds[4], b1.data(), words * 8, (off_t)(r0 * m * 8));
+            (void)rc;
+        }
     }
-  }
-  for (int i = 0; i < 5; i++) close(fds[i]);
+    for (int i = 0; i < 5; i++) close(fds[i]);
 }
 
-void DealerQueries(const std::string& dir, const Params& par,
-                   const uint8_t seed[16], uint32_t qid_start, uint32_t nq) {
-  SetupMeta meta = LoadSetupMeta(dir);
-  if (meta.par.N != par.N || meta.par.m != par.m) {
-    fprintf(stderr, "query params N/m do not match setup\n");
-    exit(1);
-  }
-  std::vector<uint32_t> qids(nq);
-  for (uint32_t i = 0; i < nq; i++) qids[i] = qid_start + i;
-  std::vector<QueryGen> gs(nq);
-  GenerateQueries(meta, par, seed, qids.data(), nq, &dir, gs.data());
-}
-
-void DealerQueryPair(const SetupMeta& meta, const Params& par,
-                     const uint8_t seed[16], uint32_t qid,
-                     std::vector<uint8_t>* out0, std::vector<uint8_t>* out1) {
-  QueryGen g;
-  GenerateQueries(meta, par, seed, &qid, 1, nullptr, &g);
-  *out0 = std::move(g.mat[0]);
-  *out1 = std::move(g.mat[1]);
-}
-
-void RegenerateX(const SetupMeta& meta, int ties, std::vector<uint64_t>* x) {
-  uint32_t N = meta.par.N, m = meta.par.m;
-  uint32_t group = ties == 3 ? (N + 1) / 2
-                   : ties == 2 ? N / 16
-                               : N / 64;
-  x->assign((size_t)N * m, 0);
+void RegenerateX(const SetupMeta &meta, int ties, std::vector<uint64_t> *x) {
+    uint32_t N = meta.par.N, m = meta.par.m;
+    uint32_t group = ties == 3 ? (N + 1) / 2 : ties == 2 ? N / 16 : N / 64;
+    x->assign((size_t)N * m, 0);
 #pragma omp parallel for
-  for (int64_t j = 0; j < (int64_t)N; j++) {
-    uint32_t doc = ties == 0 ? (uint32_t)j
-                   : ties == 3 ? (uint32_t)(j / 2)
-                               : (uint32_t)(j % group);
-    uint8_t rk[16];
-    PrfStream::DeriveKey(meta.seed_x, doc, rk);
-    GenQueryFixed(rk, m, x->data() + (size_t)j * m);
-  }
+    for (int64_t j = 0; j < (int64_t)N; j++) {
+        uint32_t doc = ties == 0 ? (uint32_t)j
+            : ties == 3          ? (uint32_t)(j / 2)
+                                 : (uint32_t)(j % group);
+        uint8_t rk[16];
+        PrfStream::DeriveKey(meta.seed_x, doc, rk);
+        GenQueryFixed(rk, m, x->data() + (size_t)j * m);
+    }
+}
+
+void DealerMaterial(const std::string &dir, const QueryParams &p, uint32_t qid, uint32_t attempt,
+    const uint8_t base_seed[16], double *gen_seconds) {
+    // Every pool and both shuffle permutations below derive from a
+    // (seed, qid, attempt)-bound subkey ("p2rag-query"), so a restart gets
+    // fresh masks and a fresh shuffle (independent overflow), and two
+    // queries never share position masks or permutations (cross-query
+    // difference leakage).
+    uint8_t seed[16];
+    {
+        uint8_t dom[16];
+        PrfStream::DeriveKey(base_seed, kQueryDomain, dom);
+        PrfStream(dom).Bytes(((uint64_t)qid * 64 + attempt) * 16, 16, seed);
+    }
+    const int in_bits = p.InBits();
+    const uint64_t mask_dom = DomMask(in_bits);
+    // Profile sanity: each level's input capacity must at least hold its
+    // sample (true for every table profile; forced test capacities too).
+    for (int lvl = 1; lvl < 3; lvl++)
+        if (p.LevelIn(lvl) < p.lvl_m[lvl]) {
+            fprintf(stderr, "invalid params: level %d input cap %u < sample %u\n", lvl,
+                p.LevelIn(lvl), p.lvl_m[lvl]);
+            exit(1);
+        }
+    int64_t t0 = NowNs();
+    SetupMeta meta = LoadSetupMeta(dir);
+    EnsureDcfInit(meta);
+    const uint32_t N = p.N;
+    MaterialCounts c = MaterialCounts::For(p);
+    MaterialLayout lay = MaterialLayoutFor(p, 0);
+    uint8_t sub[16];
+
+    // Streaming: two pre-sized files; only small sections and one chunk of
+    // keys per pool ever live in RAM.
+    char path0[512], path1[512];
+    snprintf(path0, sizeof(path0), "%s/s0/q%ua%u.bin", dir.c_str(), qid, attempt);
+    snprintf(path1, sizeof(path1), "%s/s1/q%ua%u.bin", dir.c_str(), qid, attempt);
+    int fd0 = open(path0, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd1 = open(path1, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd0 < 0 || fd1 < 0) {
+        fprintf(stderr, "cannot create query material files\n");
+        exit(1);
+    }
+    if (ftruncate(fd0, (off_t)lay.total) != 0 || ftruncate(fd1, (off_t)lay.total) != 0) {
+        fprintf(stderr, "cannot size query material files\n");
+        exit(1);
+    }
+    size_t peak_bytes = 0;
+    MaterialHeader h = {};
+    h.magic = kMaterialMagic;
+    h.version = kMaterialVersion;
+    h.N = N;
+    h.k = p.k;
+    h.n_levels = 3;
+    h.b_bits = (uint32_t)p.IdxBits();
+    h.in_bits = (uint32_t)in_bits;
+    h.eps = p.eps;
+    h.z = p.z;
+    for (int l = 0; l < 3; l++) {
+        h.lvl_type[l] = (uint32_t)p.lvl_type[l];
+        h.lvl_m[l] = p.lvl_m[l];
+        h.caps[l] = p.caps[l];
+    }
+    PwriteAll(fd0, &h, sizeof(h), 0);
+    h.party = 1;
+    PwriteAll(fd1, &h, sizeof(h), 0);
+
+    // Mask pools (full values kept for key derivation; shares per party).
+    std::vector<uint64_t> pos, fm;
+    std::vector<uint64_t> lp[3], lc[3];
+    MaskPool(seed, 0xA0, N, in_bits, &pos);
+    for (int lvl = 0; lvl < 3; lvl++) {
+        MaskPool(seed, (uint32_t)(0xA1 + 2 * lvl), PivotSlots(p.lvl_type[lvl]), in_bits, &lp[lvl]);
+        if (lvl > 0) MaskPool(seed, (uint32_t)(0xA7 + lvl), p.LevelIn(lvl), in_bits, &lc[lvl]);
+    }
+    MaskPool(seed, 0xA9, p.F(), in_bits, &fm);
+    // Shuffle correlations.
+    const size_t V4 = kElemWords * (size_t)N;
+    std::vector<uint64_t> A1(V4), R1(V4), A2(V4), R2(V4), B1(V4), B2(V4);
+    std::vector<uint32_t> pi0, pi1;
+    {
+        PrfStream::DeriveKey(seed, 0xB0, sub);
+        PrfStream st(sub);
+        st.Bytes(0, V4 * 8, (uint8_t *)A1.data());
+        st.Bytes(V4 * 8, V4 * 8, (uint8_t *)R1.data());
+        st.Bytes(2 * V4 * 8, V4 * 8, (uint8_t *)A2.data());
+        st.Bytes(3 * V4 * 8, V4 * 8, (uint8_t *)R2.data());
+    }
+    {
+        uint8_t s0[16], s1k[16];
+        PrfStream::DeriveKey(seed, 0xB1, s0);
+        PrfStream::DeriveKey(seed, 0xB2, s1k);
+        RandPerm(N, s0, &pi0);
+        RandPerm(N, s1k, &pi1);
+    }
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < (int64_t)N; i++) {
+        uint32_t src0 = pi0[i], src1 = pi1[i];
+        for (size_t w = 0; w < kElemWords; w++) {
+            B1[kElemWords * (size_t)i + w] =
+                A1[kElemWords * (size_t)src0 + w] - R1[kElemWords * (size_t)i + w];
+            B2[kElemWords * (size_t)i + w] =
+                A2[kElemWords * (size_t)src1 + w] - R2[kElemWords * (size_t)i + w];
+        }
+    }
+    {
+        // Party 0 block [B1|A2|R2|pi0]; party 1 [A1|R1|B2|pi1].
+        std::vector<uint64_t> blk0(3 * V4 + (N + 1) / 2 + 1);
+        std::vector<uint64_t> blk1(blk0.size());
+        memcpy(blk0.data(), B1.data(), V4 * 8);
+        memcpy(blk0.data() + V4, A2.data(), V4 * 8);
+        memcpy(blk0.data() + 2 * V4, R2.data(), V4 * 8);
+        memcpy((uint8_t *)blk0.data() + 3 * V4 * 8, pi0.data(), (size_t)N * 4);
+        memcpy(blk1.data(), A1.data(), V4 * 8);
+        memcpy(blk1.data() + V4, R1.data(), V4 * 8);
+        memcpy(blk1.data() + 2 * V4, B2.data(), V4 * 8);
+        memcpy((uint8_t *)blk1.data() + 3 * V4 * 8, pi1.data(), (size_t)N * 4);
+        peak_bytes = std::max(peak_bytes, 2 * blk0.size() * 8);
+        PwriteAll(fd0, blk0.data(), lay.shuf_bytes, lay.off_shuf);
+        PwriteAll(fd1, blk1.data(), lay.shuf_bytes, lay.off_shuf);
+    }
+
+    // Dot correlations [a] and [Ba].
+    std::vector<uint64_t> a0(kEmbdim), a1(kEmbdim), avec(kEmbdim);
+    {
+        PrfStream::DeriveKey(seed, 0xC0, sub);
+        PrfStream st(sub);
+        st.Bytes(0, kEmbdim * 8, (uint8_t *)a0.data());
+        st.Bytes(kEmbdim * 8, kEmbdim * 8, (uint8_t *)a1.data());
+    }
+    for (int t = 0; t < kEmbdim; t++) avec[t] = a0[t] + a1[t];
+    PwriteAll(fd0, a0.data(), kEmbdim * 8, lay.off_a);
+    PwriteAll(fd1, a1.data(), kEmbdim * 8, lay.off_a);
+    std::vector<uint64_t> ba0(N), ba1(N);
+    {
+#pragma omp parallel
+        {
+            std::vector<uint64_t> lb0(kEmbdim), lb1(kEmbdim);
+            PrfStream s0(meta.seed_b0), s1(meta.seed_b1);
+#pragma omp for schedule(static)
+            for (int64_t j = 0; j < (int64_t)N; j++) {
+                s0.Bytes((uint64_t)j * kEmbdim * 8, kEmbdim * 8, (uint8_t *)lb0.data());
+                s1.Bytes((uint64_t)j * kEmbdim * 8, kEmbdim * 8, (uint8_t *)lb1.data());
+                uint64_t acc0 = 0, acc1 = 0;
+                for (int t = 0; t < kEmbdim; t++) {
+                    acc0 += lb0[t] * avec[t];
+                    acc1 += lb1[t] * avec[t];
+                }
+                ba0[j] = acc0;
+                ba1[j] = acc1;
+            }
+        }
+    }
+    peak_bytes = std::max(peak_bytes, 2 * ba0.size() * 8);
+    PwriteAll(fd0, ba0.data(), (size_t)N * 8, lay.off_ba);
+    PwriteAll(fd1, ba1.data(), (size_t)N * 8, lay.off_ba);
+
+    // Mask share sections: share splits derived from one PRG stream. Pools
+    // in order: pos, lp[0..2], lc[1..2], f.
+    {
+        const std::vector<uint64_t> *pools[7] = {&pos, &lp[0], &lp[1], &lp[2], &lc[1], &lc[2], &fm};
+        const size_t ns[7] = {(size_t)N, (size_t)PivotSlots(p.lvl_type[0]),
+            (size_t)PivotSlots(p.lvl_type[1]), (size_t)PivotSlots(p.lvl_type[2]),
+            (size_t)p.LevelIn(1), (size_t)p.LevelIn(2), (size_t)p.F()};
+        const size_t offs[7] = {lay.off_pos_masks, lay.off_l_piv[0], lay.off_l_piv[1],
+            lay.off_l_piv[2], lay.off_l_cm[1], lay.off_l_cm[2], lay.off_f_masks};
+        size_t total_sh = 0;
+        for (int q = 0; q < 7; q++) total_sh += ns[q];
+        std::vector<uint64_t> sh_stream(total_sh);
+        {
+            uint8_t sub16[16];
+            PrfStream::DeriveKey(seed, 0xD0, sub16);
+            if (total_sh > 0) PrfStream(sub16).Bytes(0, total_sh * 8, (uint8_t *)sh_stream.data());
+        }
+        size_t off = 0;
+        for (int q = 0; q < 7; q++) {
+            std::vector<uint64_t> sh0(ns[q]), sh1(ns[q]);
+            peak_bytes = std::max(peak_bytes, 2 * ns[q] * 8);
+            for (size_t i = 0; i < ns[q]; i++) {
+                uint64_t s0v = sh_stream[off + i] & mask_dom;
+                uint64_t s1v = ((*pools[q])[i] - s0v) & mask_dom;
+                sh0[i] = s0v;
+                sh1[i] = s1v;
+            }
+            if (ns[q] > 0) {
+                PwriteAll(fd0, sh0.data(), ns[q] * 8, offs[q]);
+                PwriteAll(fd1, sh1.data(), ns[q] * 8, offs[q]);
+            }
+            off += ns[q];
+        }
+    }
+
+    // Key pools: rho values derived from the mask values.
+    for (int lvl = 0; lvl < 3; lvl++) {
+        const uint32_t m = p.lvl_m[lvl];
+        const uint32_t in = p.LevelIn(lvl);
+        const int type = p.lvl_type[lvl];
+        const uint64_t stride = CandStride(type, m);
+        // Sample all-pairs, canonical slot-pair order.
+        {
+            std::vector<uint64_t> rho(c.n_samp_keys[lvl]);
+#pragma omp parallel for schedule(static)
+            for (int64_t a = 0; a < (int64_t)m; a++)
+                for (uint32_t b = a + 1; b < m; b++)
+                    rho[PairIdx(a, b, m)] =
+                        (SlotMask(lc, pos, lvl, a) - SlotMask(lc, pos, lvl, b)) & mask_dom;
+            PrfStream::DeriveKey(seed, (uint32_t)(0xE0 + 2 * lvl), sub);
+            WriteKeyPool(fd0, fd1, lay.off_l_skeys[lvl], c.n_samp_keys[lvl], rho.data(), sub,
+                &peak_bytes, in_bits);
+        }
+        // Candidate keys: (non-sample slot cc, pivot q) for P levels with the
+        // pivot FIRST (rho = pivot mask - slot mask); (sample s first, slot cc)
+        // for F levels.
+        {
+            std::vector<uint64_t> rho(c.n_cand_keys[lvl]);
+#pragma omp parallel for schedule(static)
+            for (int64_t cc = 0; cc < (int64_t)(in - m); cc++)
+                for (uint64_t j = 0; j < stride; j++) {
+                    uint64_t d;
+                    if (type == kLvlF)
+                        d = SlotMask(lc, pos, lvl, j) - SlotMask(lc, pos, lvl, m + cc);
+                    else d = lp[lvl][j] - SlotMask(lc, pos, lvl, m + cc);
+                    rho[(size_t)cc * stride + j] = d & mask_dom;
+                }
+            PrfStream::DeriveKey(seed, (uint32_t)(0xE1 + 2 * lvl), sub);
+            WriteKeyPool(fd0, fd1, lay.off_l_ckeys[lvl], c.n_cand_keys[lvl], rho.data(), sub,
+                &peak_bytes, in_bits);
+        }
+    }
+    // Final all-pairs keys.
+    {
+        std::vector<uint64_t> rho(c.n_final_keys);
+        const uint32_t fcap = p.F();
+#pragma omp parallel for schedule(static)
+        for (int64_t a = 0; a < (int64_t)fcap; a++)
+            for (uint32_t b = a + 1; b < fcap; b++)
+                rho[PairIdx(a, b, fcap)] = (fm[a] - fm[b]) & mask_dom;
+        PrfStream::DeriveKey(seed, 0xE6, sub);
+        WriteKeyPool(
+            fd0, fd1, lay.off_f_keys, c.n_final_keys, rho.data(), sub, &peak_bytes, in_bits);
+    }
+
+    if (fsync(fd0) != 0 || fsync(fd1) != 0) {
+        fprintf(stderr, "fsync failed\n");
+        exit(1);
+    }
+    close(fd0);
+    close(fd1);
+    fprintf(stderr,
+        "[query material dealer] N=%u k=%u keys=%zu peak scratch ~%.2f GB "
+        "(tmpfs %.2f GB/server)\n",
+        N, p.k, c.total_keys(), (double)peak_bytes / 1073741824.0,
+        (double)lay.total / 1073741824.0);
+    if (gen_seconds) *gen_seconds = (double)(NowNs() - t0) / 1e9;
+}
+
+CorpusShares::CorpusShares(
+    int party, uint32_t N, uint32_t m, const std::string &setup_dir, int threads)
+    : party_(party), N_(N), m_(m), threads_(threads) {
+    omp_set_num_threads(threads_);
+    size_t bytes = (size_t)N_ * m_ * 8;
+    std::string sdir = setup_dir + "/s" + std::to_string(party);
+    E_ = MapRo(sdir + "/E.bin", bytes, &fd_e_);
+    B_ = MapRo(sdir + "/B.bin", bytes, &fd_b_);
+}
+
+CorpusShares::~CorpusShares() {
+    size_t bytes = (size_t)N_ * m_ * 8;
+    munmap((void *)E_, bytes);
+    munmap((void *)B_, bytes);
+    if (fd_e_ >= 0) close(fd_e_);
+    if (fd_b_ >= 0) close(fd_b_);
+}
+
+void CorpusShares::Pretouch() {
+    size_t bytes = (size_t)N_ * m_ * 8;
+    const size_t page = 4096;
+#pragma omp parallel for schedule(static)
+    for (int64_t off = 0; off < (int64_t)bytes; off += (int64_t)page)
+        if (*(volatile const uint64_t *)((const uint8_t *)E_ + off) == 0xdeadbeef)
+            fprintf(stderr, "unreachable\n");
+#pragma omp parallel for schedule(static)
+    for (int64_t off = 0; off < (int64_t)bytes; off += (int64_t)page)
+        if (*(volatile const uint64_t *)((const uint8_t *)B_ + off) == 0xdeadbeef)
+            fprintf(stderr, "unreachable\n");
 }
 
 }  // namespace p2rag
