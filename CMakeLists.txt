@@ -60,3 +60,6 @@ if(BUILD_TESTING)
     target_link_libraries(dcf_u64_test GTest::gtest_main dcf OpenSSL::Crypto)
     gtest_discover_tests(dcf_u64_test)
 endif()
+
+# P2RAG beta-server spike (proto)
+add_subdirectory(proto)
