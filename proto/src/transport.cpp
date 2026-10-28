@@ -158,7 +158,7 @@ int Transport::RecvEither(
     }
     fprintf(stderr, "transport desync: phase %d len %u not one of the expected messages\n",
         (int)h.phase, h.len);
-    exit(1);
+    return -1;
 }
 
 void Transport::Exchange(int phase, const void *sbuf, size_t slen, void *rbuf, size_t rlen) {

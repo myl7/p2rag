@@ -10,7 +10,7 @@ SHARDS=6
 run_set () {  # N nq
   local N=$1 nq=$2
   local setup=setup/N${N}
-  if [ ! -f $setup/meta.bin ]; then
+  if [ ! -f $setup/public.bin ]; then
     ./build/proto/p2rag_dealer setup --dir $setup --N $N \
       --seed $(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   fi

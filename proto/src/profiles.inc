@@ -25,5 +25,5 @@ inline constexpr SelProfileEntry kSelProfiles[] = {
 inline constexpr uint32_t kPirBucketClasses[][3] = {
 {1,16,112},
 {17,100,256},
-{101,1024,1536},
+{101,1024,1632},
 };

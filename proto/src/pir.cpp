@@ -172,12 +172,15 @@ bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16]
     // depends on the placement.
     std::vector<uint32_t> pos(B);
     {
+        // Dummy positions are uniform over the whole domain [0, D), padding
+        // included (D is a power of two, so masking is exact); this also
+        // covers empty buckets.
         PrfStream rng(pos_key);
         for (uint32_t b = 0; b < B; b++) {
-            const uint32_t n = lay.counts[b] == 0 ? 1 : lay.counts[b];
+            const uint64_t dmask = ((uint64_t)1 << lay.dom_bits[b]) - 1;
             uint64_t raw = 0;
             rng.Bytes((uint64_t)b * 8, 8, (uint8_t *)&raw);
-            pos[b] = (uint32_t)(raw % n);
+            pos[b] = (uint32_t)(raw & dmask);
         }
     }
     std::vector<int32_t> row_bucket(k, -1);
@@ -265,14 +268,14 @@ struct PirService::Impl {
 };
 
 PirService::PirService(
-    int party, const std::string &dir, uint32_t N, uint32_t doc_len, const uint8_t salt[16])
+    int party, const std::string &share_dir, uint32_t N, uint32_t doc_len, const uint8_t salt[16])
     : doc_len_(doc_len) {
     impl_ = new Impl;
     impl_->party = party;
     impl_->N = N;
     memcpy(impl_->salt, salt, 16);
     char path[512];
-    snprintf(path, sizeof(path), "%s/s%d/store.bin", dir.c_str(), party);
+    snprintf(path, sizeof(path), "%s/store.bin", share_dir.c_str());
     impl_->fd = open(path, O_RDONLY);
     if (impl_->fd < 0) {
         fprintf(stderr, "cannot open %s\n", path);
@@ -352,7 +355,10 @@ void PirService::AnswerFrom(const uint8_t *req, size_t req_len, uint32_t k, Tran
             memset(blk, 0, row);
             // The share bytes sum to 1{x = alpha} in Z_{2^8}; the low bit
             // of each party's share is its selection mask, so the two
-            // blocks XOR to the selected row.
+            // blocks XOR to the selected row. The answer covers the whole
+            // domain: positions n..D-1 are padding entries, all-zero
+            // ciphertexts, whose XOR contribution is zero, so only the n
+            // stored rows are read.
             for (uint32_t x = 0; x < n; x++) {
                 if ((shares[x] & 1) == 0) continue;
                 const uint8_t *src = store + (size_t)lay.docs[lay.offsets[b] + x] * row;

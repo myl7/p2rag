@@ -46,6 +46,17 @@ const uint64_t *MapX(const std::string &path, size_t bytes) {
     return (const uint64_t *)p;
 }
 
+// Derivation labels of the user's streams (applied to --seed), one per
+// purpose; each is then keyed by the query index. --seed and the three
+// per-purpose keys are derivation parents only; the per-query keys below
+// them key the CTR streams (PirFetch derives its own two stream keys from
+// its per-query key). No key is used both ways.
+enum UserLabel : uint32_t {
+    kUserLblPir = 1,         // PIR request randomness (DPF root seeds, dummy positions)
+    kUserLblQuery = 2,       // synthetic test query vectors
+    kUserLblQueryShare = 3,  // the uniform share p^(0) of every query
+};
+
 // One released row after reconstruction.
 struct ResultRow {
     uint64_t w;
@@ -66,18 +77,21 @@ int main(int argc, char **argv) {
     uint32_t m = (uint32_t)ArgInt(argc, argv, "--m", kEmbdim);
     std::string q_file = ArgStr(argc, argv, "--q-file", "");
     std::string x_file = ArgStr(argc, argv, "--x-file", "");
-    std::string meta_file = ArgStr(argc, argv, "--meta", "");
-    uint32_t qid_start = (uint32_t)ArgInt(argc, argv, "--qid-start", 0);
+    std::string pub_path = ArgStr(argc, argv, "--public", "");
+    const uint64_t user_id = (uint64_t)ArgInt(argc, argv, "--user-id", 0);
     bool test_mode = ArgInt(argc, argv, "--test", 1) != 0;
     std::string out = ArgStr(argc, argv, "--out", "");
     if (port0 == 0 || port1 == 0 || N == 0 || k == 0 || (test_mode && x_file.empty())) {
         fprintf(stderr,
             "p2rag_user --host0 H --port0 P --host1 H --port1 P --N --k "
             "[--q-file F (float32 rows, .npy or raw)] [--queries Q] [--m 1024] "
-            "[--x-file F] [--meta M] [--qid-start S] [--test 0|1] "
+            "[--x-file F] [--public F] [--user-id U] [--test 0|1] "
             "[--out verify.jsonl] [--seed hex32]\n"
-            "--meta takes the corpus setup dir (public PIR salt); with it the "
-            "user fetches the documents by PIR after each query\n");
+            "--public takes the corpus public parameter file (PIR salt, doc length);\n"
+            "with it the user fetches the documents by PIR after each query.\n"
+            "--x-file (test mode only) is the dealer's plaintext corpus.\n"
+            "Exit status: 0 all ok, 3 some query failed by restart exhaustion\n"
+            "(and nothing else went wrong), 1 otherwise.\n");
         return 1;
     }
     uint8_t seed[16];
@@ -100,19 +114,19 @@ int main(int argc, char **argv) {
     if (test_mode) X = MapX(x_file, x_bytes);
     const uint64_t wmask = (1ull << (kScoreBits + CeilLog2(N) + 1)) - 1;
     // Public corpus parameters for the PIR fetch (bucket salt, doc_len).
-    // --meta takes the corpus setup directory. Without it the user still
-    // runs queries but skips the fetch.
+    // --public takes the corpus public parameter file. Without it the user
+    // still runs queries but skips the fetch.
     SetupMeta meta;
     bool have_pir = false;
-    if (!meta_file.empty()) {
-        meta = LoadSetupMeta(meta_file);
+    if (!pub_path.empty()) {
+        meta = LoadPublicMeta(pub_path);
         if (meta.par.N != N) {
             fprintf(stderr, "meta N %u, want %u\n", meta.par.N, N);
             return 1;
         }
         have_pir = true;
         // The DPF keys the user generates must expand under the same PRG
-        // keys the servers evaluate with (they travel in the setup meta).
+        // keys the servers evaluate with (public parameters).
         DcfInit(reinterpret_cast<const uint8_t (*)[16]>(meta.prg_state));
     }
 
@@ -125,48 +139,66 @@ int main(int argc, char **argv) {
 
     uint32_t mismatches_total = 0;
     uint32_t rejects = 0;
+    uint32_t failures = 0;
     uint32_t pir_fails = 0;
-    // Per-query PIR randomness (DPF root seeds, dummy positions).
-    uint8_t pir_master[16];
-    PrfStream::DeriveKey(seed, 1, pir_master);
+    uint8_t pir_master[16], query_master[16], share_master[16];
+    PrfStream::DeriveKey(seed, kUserLblPir, pir_master);
+    PrfStream::DeriveKey(seed, kUserLblQuery, query_master);
+    PrfStream::DeriveKey(seed, kUserLblQueryShare, share_master);
     std::vector<uint64_t> p(m), p0(m), p1(m);
     for (uint32_t q = 0; q < nq; q++) {
         if (q_file.empty()) {
             uint8_t qseed[16];
-            PrfStream::DeriveKey(seed, 0x7fffffffu + q, qseed);
+            PrfStream::DeriveKey(query_master, q, qseed);
             GenQueryFixed(qseed, m, p.data());
         } else {
             std::vector<double> row(m);
             for (uint32_t t = 0; t < m; t++) row[t] = qemb[(size_t)q * m + t];
             QuantizeUnit(row.data(), m, p.data());
         }
-        // p shares: p0 uniform, p1 = p - p0. The request (k || p share) is
-        // sent once per query; the servers keep p for every attempt.
+        // p shares: p0 uniform from its own stream, p1 = p - p0. The
+        // request (user id || k || p share) is sent once per query; the
+        // servers keep p for every attempt.
         {
-            uint8_t qseed[16];
-            PrfStream::DeriveKey(seed, 0x7fffffffu + q, qseed);
-            PrfStream(qseed).Bytes((uint64_t)m * 8, (uint64_t)m * 8, (uint8_t *)p0.data());
+            uint8_t sseed[16];
+            PrfStream::DeriveKey(share_master, q, sseed);
+            PrfStream(sseed).Bytes(0, (uint64_t)m * 8, (uint8_t *)p0.data());
         }
         for (uint32_t t = 0; t < m; t++) p1[t] = p[t] - p0[t];
-        uint8_t req0[4 + (size_t)m * 8], req1[4 + (size_t)m * 8];
-        memcpy(req0, &k, 4);
-        memcpy(req1, &k, 4);
-        memcpy(req0 + 4, p0.data(), (size_t)m * 8);
-        memcpy(req1 + 4, p1.data(), (size_t)m * 8);
-        t0.Send(kPhUser, req0, sizeof(req0));
-        t1.Send(kPhUser, req1, sizeof(req1));
+        std::vector<uint8_t> req0(12 + (size_t)m * 8), req1(12 + (size_t)m * 8);
+        for (std::vector<uint8_t> *r : {&req0, &req1}) {
+            memcpy(r->data(), &user_id, 8);
+            memcpy(r->data() + 8, &k, 4);
+        }
+        memcpy(req0.data() + 12, p0.data(), (size_t)m * 8);
+        memcpy(req1.data() + 12, p1.data(), (size_t)m * 8);
+        t0.Send(kPhUser, req0.data(), req0.size());
+        t1.Send(kPhUser, req1.data(), req1.size());
 
-        // Each server replies with a status byte; on ok follow the k
-        // payload rows (4 words each, the same order on both servers).
-        uint8_t st0 = 0, st1 = 0;
-        t0.Recv(kPhUser, &st0, 1);
-        t1.Recv(kPhUser, &st1, 1);
+        // Each server replies with (status, qid); on ok follow the k
+        // payload rows (4 words each, the same order on both servers). The
+        // qid is the servers' sequence number; the PIR batch names it.
+        uint8_t h0[kReplyHeaderBytes], h1[kReplyHeaderBytes];
+        t0.Recv(kPhUser, h0, sizeof(h0));
+        t1.Recv(kPhUser, h1, sizeof(h1));
+        const uint8_t st0 = h0[0], st1 = h1[0];
+        uint32_t qid = 0, qid1 = 0;
+        memcpy(&qid, h0 + 1, 4);
+        memcpy(&qid1, h1 + 1, 4);
+        if (qid != qid1) {
+            fprintf(stderr, "query %u: the servers report qids %u and %u\n", q, qid, qid1);
+            return 1;
+        }
         if (st0 != kReplyOk || st1 != kReplyOk) {
-            rejects += st0 != kReplyOk || st1 != kReplyOk;
-            printf("query %u: REJECT (status %u/%u)\n", q, st0, st1);
+            // No payload and no PIR batch for this query.
+            const bool failed = st0 == kReplyFail && st1 == kReplyFail;
+            if (failed) failures++;
+            else rejects++;
+            printf("query %u (qid %u): %s (status %u/%u)\n", q, qid,
+                failed ? "FAILED (every attempt restarted)" : "REJECT", st0, st1);
             JsonLine j;
             j.Add("query", (int64_t)q);
-            j.Add("rejected", (int64_t)1);
+            j.Add(failed ? "failed" : "rejected", (int64_t)1);
             if (outf != nullptr) fprintf(outf, "%s\n", j.Render().c_str());
             continue;
         }
@@ -228,7 +260,7 @@ int main(int argc, char **argv) {
                 if (hit != k) mism = N + 7;
             }
         }
-        // PIR fetch of the k returned documents (skipped without --meta).
+        // PIR fetch of the k returned documents (skipped without --public).
         PirTimings ptim;
         std::vector<JsonlDoc> docs;
         std::vector<uint32_t> unplaced;
@@ -243,8 +275,8 @@ int main(int argc, char **argv) {
             }
             uint8_t pseed[16];
             PrfStream::DeriveKey(pir_master, q, pseed);
-            pir_ok = PirFetch(qid_start + q, N, meta.doc_len, meta.pir_salt, pseed, pr, t0, t1,
-                &docs, &unplaced, &ptim, &pir_refused);
+            pir_ok = PirFetch(qid, N, meta.doc_len, meta.pir_salt, pseed, pr, t0, t1, &docs,
+                &unplaced, &ptim, &pir_refused);
             for (uint32_t i = 0; i < docs.size(); i++)
                 printf("  doc %u: id='%s' text[%zu]=%s...\n", i, docs[i].id.c_str(),
                     docs[i].text.size(), docs[i].text.substr(0, 24).c_str());
@@ -270,7 +302,8 @@ int main(int argc, char **argv) {
         if (outf != nullptr) fprintf(outf, "%s\n", j.Render().c_str());
     }
     if (outf != nullptr) fclose(outf);
-    printf("user done: %u queries, %u rejects, %u total mismatches, %u PIR failures\n", nq, rejects,
-        mismatches_total, pir_fails);
-    return (mismatches_total == 0 && rejects == 0 && pir_fails == 0) ? 0 : 1;
+    printf("user done: %u queries, %u rejects, %u failures, %u total mismatches, %u PIR failures\n",
+        nq, rejects, failures, mismatches_total, pir_fails);
+    if (mismatches_total != 0 || rejects != 0 || pir_fails != 0) return 1;
+    return failures != 0 ? 3 : 0;
 }

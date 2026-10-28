@@ -25,6 +25,7 @@ namespace p2rag {
 
 enum PhaseId {
     kPhDot = 1,      // dot-product opening of the masked query
+    kPhCheck = 2,    // public-check frame between the servers
     kPhUser = 6,     // user <-> server messages (not inter-server traffic)
     kPhShuffle = 7,  // secret shuffle (two directional steps)
     kPhLevel1 = 8,   // selection level 1
@@ -63,9 +64,10 @@ public:
 
     // Receives one framed message that is either phase_a with exactly len_a
     // bytes or phase_b with at most cap_b bytes (its true length is
-    // returned in *len_b). Returns the phase of the message received. Used
-    // at the query/PIR boundary of the user connection, where the next
-    // message may be either kind.
+    // returned in *len_b). Returns the phase of the message received, or -1
+    // for any other frame (its payload is not read; the connection is out
+    // of sync and the caller must end it). Used at the query/PIR boundary
+    // of the user connection, where the next message may be either kind.
     int RecvEither(int phase_a, void *buf_a, size_t len_a, int phase_b, void *buf_b, size_t cap_b,
         size_t *len_b);
 

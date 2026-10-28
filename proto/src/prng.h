@@ -22,7 +22,10 @@ public:
     // offsets that are multiples of 16).
     void Bytes(uint64_t byte_offset, uint64_t len, uint8_t *out);
 
-    // Derives a 16-byte subkey from a master seed (deterministic).
+    // Derives a 16-byte subkey from a master seed (deterministic):
+    // AES_master(label || 0^12). A key used as a derivation parent must
+    // never also key a PrfStream: the derivation input of label 0 equals
+    // the CTR block of counter 0, so the two uses would share outputs.
     static void DeriveKey(const uint8_t master[16], uint32_t label, uint8_t out[16]);
 
 private:

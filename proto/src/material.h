@@ -111,7 +111,7 @@ MaterialLayout MaterialLayoutFor(const QueryParams &p, int party);
 // kmin/kmax are the profile-class bounds of the generation k: the material
 // serves every k in [kmin, kmax].
 constexpr uint32_t kMaterialMagic = 0x5032524D;  // "P2RM"
-constexpr uint32_t kMaterialVersion = 2;
+constexpr uint32_t kMaterialVersion = 3;
 struct MaterialHeader {
     uint32_t magic, version, N, kmin, kmax, party, n_levels, b_bits, in_bits, qid, attempt;
     uint32_t lvl_type[3], lvl_m[3], caps[3];

@@ -21,6 +21,7 @@ import atexit
 import csv
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -186,7 +187,7 @@ def setup_dir(N, ties=False):
 
 def ensure_setup(N, ties=False):
     d = setup_dir(N, ties)
-    if not os.path.exists(os.path.join(d, "meta.bin")) or \
+    if not os.path.exists(os.path.join(d, "public.bin")) or \
             not os.path.exists(os.path.join(d, "s0", "K.bin")):
         os.makedirs(REPO_SETUP, exist_ok=True)
         sh(f"{BIN}/p2rag_dealer setup --dir {d} --N {N} --L 512 "
@@ -286,6 +287,22 @@ def _write_rows(csvw, stats_files, verify_path, tag, git, cmd0, N, k,
                 })
 
 
+SERVER_SHARE_FILES = {"E.bin", "B.bin", "K.bin", "store.bin"}
+MATERIAL_RE = re.compile(r"^q\d+a\d+\.bin$")
+
+
+def assert_server_dirs(party, share_dir, qdir):
+    """Server `party` may see only its own files: its corpus shares in
+    share_dir and its per-attempt material in qdir. Anything else (the
+    other server's files, dealer-private files, the public file copied in)
+    stops the run."""
+    extra = set(os.listdir(share_dir)) - SERVER_SHARE_FILES
+    extra |= {f for f in os.listdir(qdir) if not MATERIAL_RE.match(f)}
+    if extra:
+        raise RuntimeError(f"server {party} directories hold foreign files: "
+                           f"{sorted(extra)}")
+
+
 def _launch_once(cmd0, cmd1, cmdu, tag, timeout_s):
     """One launch attempt. Returns (rc0, rc1, rcu, pu, err)."""
     p0 = p1 = None
@@ -359,9 +376,8 @@ def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
     # Per-query host state, recorded with every measurement row.
     qload1, qmem = host_load_mem()
     sh(f"mkdir -p {tmp_setup}/s0 {tmp_setup}/s1")
-    sh(f"cp {setup}/meta.bin {tmp_setup}/ 2>/dev/null || true")
     t0 = time.time()
-    sh_dealer(f"{BIN}/p2rag_dealer material --dir {tmp_setup} --N {N} "
+    sh_dealer(f"{BIN}/p2rag_dealer material --dir {setup} --out {tmp_setup} --N {N} "
               f"--k {k} --queries 1 --attempts 1 --qid-start {qid} "
               f"--seed {os.urandom(16).hex()}")
     dealer_s = time.time() - t0
@@ -374,35 +390,45 @@ def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
             os.remove(f)
 
     cmd0_ref = [""]
+    # Each server gets the public parameter file and its own directories
+    # only; the run aborts if either directory holds anything else.
+    for b in (0, 1):
+        assert_server_dirs(b, os.path.join(setup, f"s{b}"),
+                           os.path.join(tmp_setup, f"s{b}"))
 
     def builder(ports):
         port_peer, port_u0, port_u1 = ports
         cmd0 = (f"numactl --physcpubind=0-35 --preferred=0 "
-                f"{BIN}/p2rag_server --party 0 --setup-dir {setup} "
-                f"--qdir {tmp_setup} --N {N} --queries 1 "
+                f"{BIN}/p2rag_server --party 0 --public {setup}/public.bin "
+                f"--share-dir {setup}/s0 --qdir {tmp_setup}/s0 "
+                f"--N {N} --queries 1 "
                 f"--qid-start {qid} --peer-port {port_peer} "
                 f"--user-port {port_u0} --threads {threads} "
                 f"--delay-ns {delay_ns} --bw-bytes-per-s {int(bw_bps)} "
                 f"--attempts 1 --out {stats0}")
         cmd0_ref[0] = cmd0
         cmd1 = (f"numactl --physcpubind=36-71 --preferred=1 "
-                f"{BIN}/p2rag_server --party 1 --setup-dir {setup} "
-                f"--qdir {tmp_setup} --N {N} --queries 1 "
+                f"{BIN}/p2rag_server --party 1 --public {setup}/public.bin "
+                f"--share-dir {setup}/s1 --qdir {tmp_setup}/s1 "
+                f"--N {N} --queries 1 "
                 f"--qid-start {qid} --peer-host 127.0.0.1 "
                 f"--peer-port {port_peer} --user-port {port_u1} "
                 f"--threads {threads} --delay-ns {delay_ns} "
                 f"--bw-bytes-per-s {int(bw_bps)} --attempts 1 "
                 f"--out {stats1}")
         cmdu = (f"{BIN}/p2rag_user --port0 {port_u0} --port1 {port_u1} "
-                f"--queries 1 --N {N} --k {k} --x-file {setup}/X.bin "
-                f"--meta {setup} --qid-start {qid} "
+                f"--queries 1 --N {N} --k {k} "
+                f"--x-file {setup}/dealer/X.bin "
+                f"--public {setup}/public.bin "
                 f"--out {verify} --seed {user_seed}")
         return cmd0, cmd1, cmdu
 
     kind = "fail"
     try:
         rc0, rc1, rcu, pu, _ = _run_servers(builder, tag)
-        if rc0 == 3 or rc1 == 3:
+        if rc0 == 0 and rc1 == 0 and rcu == 3:
+            # Restart exhaustion: the servers sent the failure status and
+            # kept serving; the user reports it with exit status 3.
             kind = "restart"
         elif rc0 == 0 and rc1 == 0 and rcu == 0:
             kind = "ok"
@@ -419,10 +445,6 @@ def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
             f = os.path.join(tmp_setup, p, f"q{qid}a0.bin")
             if os.path.exists(f):
                 os.remove(f)
-        try:
-            os.remove(os.path.join(tmp_setup, "meta.bin"))
-        except FileNotFoundError:
-            pass
     return {"kind": kind, "created": created, "deleted": created,
             "stats": (stats0, stats1), "verify": verify,
             "cmd0": cmd0_ref[0], "dealer_s": dealer_s,

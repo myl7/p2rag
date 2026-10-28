@@ -25,13 +25,19 @@ int main(int argc, char **argv) {
             "[--L 512] [--seed hex32|auto]\n"
             "       p2rag_dealer import --dir D --emb F --docs F --L bytes "
             "[--truncate] [--seed hex32|auto]\n"
-            "       p2rag_dealer material --dir D --N N --k K [--queries Q] "
+            "       p2rag_dealer material --dir D [--out O] --N N --k K [--queries Q] "
             "[--attempts A] [--qid-start S] [--seed hex32|auto]\n"
+            "setup/import write D/public.bin (public parameters), D/s0 and D/s1 (each\n"
+            "server's own files) and D/dealer (dealer-private: seeds, X.bin,\n"
+            "owner_map.jsonl; never given to a server). --L must be a multiple of 16.\n"
             "import reads float32 embeddings (.npy or raw P2RF) and JSONL "
             "documents,\npermutes the corpus, quantizes, and writes the "
-            "shares, keys, ciphertext store\nand owner_map.jsonl. "
+            "shares, keys and ciphertext store. "
             "Re-encrypting a document after an update must draw a new K_j "
-            "(the\nnonce is public and fixed per index).\n");
+            "(the\nnonce is public and fixed per index).\n"
+            "material reads D and writes O/s0/q<qid>a<att>.bin and O/s1/... (O defaults\n"
+            "to D); --seed is the material master seed, and a qid is never reused under\n"
+            "one seed.\n");
         return 1;
     }
     uint8_t seed[16];
@@ -46,8 +52,6 @@ int main(int argc, char **argv) {
             fprintf(stderr, "setup needs --dir and --N\n");
             return 1;
         }
-        mkdir(dir.c_str(), 0755);
-        for (const char *sub : {"/s0", "/s1"}) mkdir((dir + sub).c_str(), 0755);
         DealerSetup(dir, N, m, ties ? 1 : 0, L, seed);
         printf("setup done N=%u m=%u ties=%d L=%u seed=", N, m, ties ? 1 : 0, L);
         Hex16(seed);
@@ -62,8 +66,6 @@ int main(int argc, char **argv) {
             fprintf(stderr, "import needs --dir --emb --docs --L\n");
             return 1;
         }
-        mkdir(dir.c_str(), 0755);
-        for (const char *sub : {"/s0", "/s1"}) mkdir((dir + sub).c_str(), 0755);
         size_t truncated = 0;
         int64_t t0 = NowNs();
         DealerImport(dir, emb, docs, L, truncate, seed, &truncated);
@@ -73,6 +75,7 @@ int main(int argc, char **argv) {
         printf("\n");
     } else if (strcmp(argv[1], "material") == 0) {
         std::string dir = ArgStr(argc, argv, "--dir", "");
+        std::string out_dir = ArgStr(argc, argv, "--out", dir);
         uint32_t N = (uint32_t)ArgInt(argc, argv, "--N", 0);
         uint32_t k = (uint32_t)ArgInt(argc, argv, "--k", 0);
         // The profile (levels and caps) comes from the fixed public table;
@@ -89,7 +92,7 @@ int main(int argc, char **argv) {
         for (uint32_t q = qid0; q < qid0 + nq; q++)
             for (uint32_t a = 0; a < attempts; a++) {
                 double gsec = 0;
-                DealerMaterial(dir, qp, q, a, seed, &gsec);
+                DealerMaterial(dir, out_dir, qp, q, a, seed, &gsec);
                 gen_total += gsec;
             }
         MaterialCounts c = MaterialCounts::For(qp);

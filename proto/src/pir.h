@@ -48,8 +48,12 @@ void PirBucketsOf(uint64_t j, uint32_t B, const uint8_t salt[16], uint32_t out[3
 // from (N, B, salt) alone.
 struct PirLayout {
     uint32_t B = 0;
-    std::vector<uint32_t> counts;   // documents per bucket
-    std::vector<int> dom_bits;      // ceil(log2(max(counts, 1))) per bucket
+    std::vector<uint32_t> counts;  // documents per bucket
+    // Per bucket: the DPF domain is D = 2^dom_bits with dom_bits =
+    // max(1, ceil(log2(max(1, n)))) for n entries (the DPF needs at least
+    // one bit, so D = 2 for n <= 1). Positions n..D-1 are padding entries,
+    // all-zero ciphertexts.
+    std::vector<int> dom_bits;
     std::vector<uint32_t> offsets;  // prefix sums, B + 1 entries
     std::vector<uint32_t> docs;     // concatenated sorted bucket lists
     static PirLayout Build(uint32_t N, uint32_t B, const uint8_t salt[16]);
@@ -96,9 +100,10 @@ bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16]
 // Server-side PIR state: the store mapping and the per-class layouts.
 class PirService {
 public:
-    // Maps <dir>/s<party>/store.bin (N rows of doc_len + 16 bytes).
-    PirService(
-        int party, const std::string &dir, uint32_t N, uint32_t doc_len, const uint8_t salt[16]);
+    // Maps <share_dir>/store.bin (N rows of doc_len + 16 bytes), this
+    // server's own copy of the ciphertext store.
+    PirService(int party, const std::string &share_dir, uint32_t N, uint32_t doc_len,
+        const uint8_t salt[16]);
     ~PirService();
     PirService(const PirService &) = delete;
     PirService &operator=(const PirService &) = delete;

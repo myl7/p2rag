@@ -5,7 +5,10 @@ network between the servers (shim off), 16 threads each.
 Runs from a machine that can ssh to both hosts. No cross-host data
 transfer: both hosts regenerate identical setup and per-query material by
 running their own dealer with the same seeds (generation is deterministic
-given the seeds stored in the setup meta / passed on the command line).
+given the seeds passed on the command line). Each host then holds a full
+setup directory, dealer-private part included; this is a sanity harness for
+the network path, and each server is still given only its own directory
+(--share-dir root/s<b>, --qdir root/s<b>) and the public parameter file.
 """
 
 import argparse
@@ -121,22 +124,24 @@ def main():
             tag = f"cross_N{N}_k{k}"
             cmd0 = (f"numactl --physcpubind=0-17 --membind=0 "
                     f"{ADIR}/build/proto/p2rag_server --party 0 "
-                    f"--setup-dir {SETUP}/N{N}_crossA "
-                    f"--qdir {SETUP}/N{N}_crossA --N {N} "
+                    f"--public {SETUP}/N{N}_crossA/public.bin "
+                    f"--share-dir {SETUP}/N{N}_crossA/s0 "
+                    f"--qdir {SETUP}/N{N}_crossA/s0 --N {N} "
                     f"--queries {args.queries} --peer-port {port_peer} "
                     f"--user-port {port_u0} --threads 16 "
                     f"--out /tmp/{tag}_s0.jsonl")
             cmd1 = (f"numactl --physcpubind=0-15 --membind=0 "
                     f"{BDIR}/build/proto/p2rag_server --party 1 "
-                    f"--setup-dir {SETUP}/N{N}_crossB "
-                    f"--qdir {SETUP}/N{N}_crossB --N {N} "
+                    f"--public {SETUP}/N{N}_crossB/public.bin "
+                    f"--share-dir {SETUP}/N{N}_crossB/s1 "
+                    f"--qdir {SETUP}/N{N}_crossB/s1 --N {N} "
                     f"--queries {args.queries} --peer-host {a_ip} "
                     f"--peer-port {port_peer} --user-port {port_u1} "
                     f"--threads 16 --out /tmp/{tag}_s1.jsonl")
             cmdu = (f"{ADIR}/build/proto/p2rag_user --port0 {port_u0} "
                     f"--host1 {b_ip} --port1 {port_u1} "
                     f"--queries {args.queries} --N {N} "
-                    f"--x-file {SETUP}/N{N}_crossA/X.bin "
+                    f"--x-file {SETUP}/N{N}_crossA/dealer/X.bin "
                     f"--out /tmp/{tag}_user.jsonl")
 
             p0 = subprocess.Popen(["ssh", A, cmd0], stdout=subprocess.PIPE,

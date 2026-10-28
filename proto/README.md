@@ -53,7 +53,9 @@ The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
 - `src/pir.{h,cpp}` — batch two-server DPF-PIR for the ciphertext store:
   the public bucket layouts (cuckoo hashing with 3 hashes, B per k class
   from `profiles/pir_buckets.json`), the user's exact-matching placement
-  and fetch flow, and the server's answer path.
+  and fetch flow, and the server's answer path. A bucket of n entries has
+  the DPF domain 2^max(1, ceil(log2 n)) padded with all-zero ciphertexts;
+  dummy positions are uniform over the whole domain.
 - `profiles/sim.py` — rank-only simulator of the selection levels.
 - `profiles/make_profiles.py` — regenerates `profiles/profiles.json`
   (fixed seeds, byte for byte); `--extra-n N1,N2` adds rows for other
@@ -96,13 +98,17 @@ final, all P2 buckets, restarts at each level), the data-owner import on a
 real-format corpus, key release (the payload rows decrypt to the right
 documents), and the PIR batch fetch (every k class at N = 2^14 and 2^16,
 forced placement failure, and the refusal rules: one batch per accepted
-query, none after a reject). The validity gate has its
+query, none after a reject or a restart failure), the dealer's secret
+material (the setup layout, no dealer seed in any server file, the [Ba]
+split, distinct mask pools), and a chi-square check of the permutation
+generator. The validity gate has its
 own tests: the interval-arc identity (exhaustive on a small ring, at the
 2^64 wrap boundaries with the real 64-bit DCF), 10^4 honest queries,
 norm/coordinate boundary vectors, wrap attempts, the 2^34 e_n attack in a
 plaintext model, and end-to-end rejects over the real transports (reject
 status at the fixed point, next query on the same connection, k
-mismatch between the servers). The tie harness and restart harness run
+mismatch between the servers at the public checks, the per-user budget).
+The tie harness and restart harness run
 from environment variables via `scripts/tie_harness.sh` and
 `scripts/restart_harness.sh`.
 
@@ -110,43 +116,64 @@ from environment variables via `scripts/tie_harness.sh` and
 
 ```
 D=/dev/shm/p2rag-impl-demo
+M=/dev/shm/p2rag-impl-demo-mat
 ./build/proto/p2rag_dealer setup    --dir $D --N 16384 --seed <32 hex>
-./build/proto/p2rag_dealer material --dir $D --N 16384 --k 16 \
+./build/proto/p2rag_dealer material --dir $D --out $M --N 16384 --k 16 \
     --queries 1 --attempts 2 --seed <32 hex>
 # S0 (NUMA node 0, physical cores 0-35)
 numactl --physcpubind=0-35 --membind=0 ./build/proto/p2rag_server \
-    --party 0 --setup-dir $D --N 16384 --k 16 --queries 1 \
+    --party 0 --public $D/public.bin --share-dir $D/s0 --qdir $M/s0 \
+    --N 16384 --queries 1 \
     --peer-port 24680 --user-port 24681 --threads 36 --out /tmp/s0.jsonl &
 # S1 (NUMA node 1, physical cores 36-71)
 numactl --physcpubind=36-71 --membind=1 ./build/proto/p2rag_server \
-    --party 1 --setup-dir $D --N 16384 --k 16 --queries 1 \
+    --party 1 --public $D/public.bin --share-dir $D/s1 --qdir $M/s1 \
+    --N 16384 --queries 1 \
     --peer-host 127.0.0.1 --peer-port 24680 --user-port 24682 \
     --threads 36 --delay-ns 500000 --out /tmp/s1.jsonl &
 ./build/proto/p2rag_user --port0 24681 --port1 24682 --queries 1 \
-    --N 16384 --k 16 --x-file $D/X.bin
+    --N 16384 --k 16 --x-file $D/dealer/X.bin --public $D/public.bin
 ```
 
+Setup writes three parts: `public.bin` (N, m, doc_len, the PIR bucket
+salt, the fixed AES keys of the DCF/DPF PRG), `s0/` and `s1/` (each
+server's own E, B share, K shares and ciphertext store), and `dealer/`
+(dealer-private: the seeds, the plaintext corpus `X.bin`,
+`owner_map.jsonl`). A server is given only the public file and its own
+directories; no server binary opens `dealer/`. The user reads `X.bin` only
+in test mode, through `--x-file`. The document length `--L` must be a
+multiple of 16 bytes and at most 2^36 - 32.
+
 `--delay-ns` is the one-way shim delay; `--bw-bytes-per-s` the shim
-bandwidth (0 = unlimited). The user's request carries k and the query
-shares; the servers resolve the profile from k and reply with a status
-byte (reject for queries outside the valid set or on public-input
-disagreement) followed on success by the k payload rows (w share, index
-share, K share) in a shared order. The user orders the rows by the
+bandwidth (0 = unlimited). The user's request carries its user id
+(`--user-id`, default 0), k and the query shares. The qid is the servers'
+sequence number (starting at `--qid-start`): both advance it after every
+request whatever the outcome, so no qid's material is used twice. Right
+after reading a request the two servers exchange one fixed-length
+public-check frame (user id, qid, k, and three bits: request well formed,
+material for this qid and k's class available, budget ok) and both reject
+unless the frames agree and every bit is set. A frame that cannot be
+parsed closes only that user connection; the server accepts the next one.
+`--budget DOCS` on the servers caps the documents released per user id
+(default: no limit); k is charged when the first attempt passes the
+validity gate (also if every attempt later restarts), and a rejected query is not charged. The servers then resolve the
+profile from k and reply with a status byte and the request's qid (the
+user names that qid in its PIR batch): ok, reject (public checks,
+or a query outside the valid set, decided at the fixed point of the
+protocol), or failure (every attempt restarted). On ok the k payload rows
+(w share, index share, K share) follow in a shared order. The connection
+stays open after a reject or a failure. The user orders the rows by the
 reconstructed composite key w. `--q-file` takes query embeddings (float32
-rows, .npy or raw) instead of generating random queries. With `--meta` (a
-corpus meta.bin) the user fetches the k returned documents by a two-server
-DPF-PIR batch after each accepted query; a batch is answered once per
-query (bound to its qid) and never after a reject. Import a real corpus
-with `p2rag_dealer import --dir D --emb F --docs F --L bytes` (JSONL
-documents; the corpus is permuted and quantized; owner_map.jsonl maps the
-released index to the source id; re-encrypting an updated document needs a
-fresh K_j). Import a
-real corpus with `p2rag_dealer import --dir D --emb F --docs F --L bytes`
-(JSONL documents; the corpus is permuted and quantized; owner_map.jsonl
-maps the released index to the source id; re-encrypting an updated
-document needs a fresh K_j). The user verifies the
-returned selection against the plaintext composite-key top-k and exits
-non-zero on any mismatch or reject. Supported k is 1 to min(1024, N/32);
+rows, .npy or raw) instead of generating random queries. With `--public`
+the user fetches the k returned documents by a two-server DPF-PIR batch
+after each accepted query; a batch is answered once per query (bound to
+its qid) and never after a reject or a failure. Import a real corpus with
+`p2rag_dealer import --dir D --emb F --docs F --L bytes` (JSONL documents;
+the corpus is permuted and quantized; `dealer/owner_map.jsonl` maps the
+released index to the source id; re-encrypting an updated document needs
+a fresh K_j). The user verifies the returned selection against the
+plaintext composite-key top-k and exits 1 on any mismatch or reject, 3 when
+the only problem is a restart failure. Supported k is 1 to min(1024, N/32);
 anything else is rejected at the dealer and at both servers.
 
 ## Regenerating the profiles

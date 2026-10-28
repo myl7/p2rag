@@ -93,6 +93,16 @@ void QuantizeUnit(const double *q, uint32_t m, uint64_t *out) {
         long long v = llrint(q[i] / norm * (double)kFixedScale);
         out[i] = (uint64_t)v;
     }
+    // The servers' validity gate accepts |p_n| <= 2^16 and
+    // ||p||^2 <= kNormBoundSq; an honest quantized query must meet both.
+    for (uint32_t i = 0; i < m; i++) {
+        const int64_t v = (int64_t)out[i];
+        if (v > (int64_t)kCoordBound || v < -(int64_t)kCoordBound) {
+            fprintf(stderr, "quantized coordinate %u = %lld exceeds the valid-query bound\n", i,
+                (long long)v);
+            abort();
+        }
+    }
     uint64_t nsq = 0;
     for (uint32_t i = 0; i < m; i++) nsq += out[i] * out[i];
     if (nsq > kNormBoundSq) {
