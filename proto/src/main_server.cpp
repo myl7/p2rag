@@ -18,6 +18,7 @@
 
 #include "common.h"
 #include "dealer.h"
+#include "pir.h"
 #include "query.h"
 #include "transport.h"
 
@@ -103,16 +104,12 @@ int main(int argc, char **argv) {
         }
         memcpy(K.data(), kd.data(), kd.size());
     }
-    for (uint32_t q = 0; q < nq; q++) {
-        QueryStats st;
-        ServeResult rc =
-            ServeUserQuery(party, srv, K.data(), qdir, qstart + q, attempts, user, peer, &st);
-        if (rc == ServeResult::kRestartExhausted) return 3;
-        if (rc == ServeResult::kFatal) return 1;
-        if (statsf != nullptr && st.k != 0)
-            fprintf(statsf, "%s\n",
-                StatsToJson(st, party, q, QueryParams::FromProfile(N, st.k)).c_str());
-    }
+    // PIR service over this corpus's store (needs the public salt).
+    PirService pir(party, setup_dir, N, meta.doc_len, meta.pir_salt);
+    const ServeResult rc =
+        ServeConnection(party, srv, K.data(), qdir, qstart, nq, attempts, &pir, user, peer, statsf);
     if (statsf != nullptr) fclose(statsf);
+    if (rc == ServeResult::kRestartExhausted) return 3;
+    if (rc == ServeResult::kFatal) return 1;
     return 0;
 }

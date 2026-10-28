@@ -31,6 +31,7 @@ struct SetupMeta {
     uint32_t ties = 0;      // tie-stress dataset
     uint32_t doc_len = 0;   // public document plaintext length L
     uint8_t seed_x[16];     // X seed
+    uint8_t pir_salt[16];   // public PIR bucket-hash salt (fixed at setup)
     uint8_t seed_b0[16];    // B0 stream seed (S0's B share)
     uint8_t seed_b1[16];    // B1 stream seed
     uint8_t prg_state[64];  // DCF PRG state, shared by dealer and servers

@@ -50,6 +50,10 @@ The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
   (`p2rag_fss_test`).
 - `src/bench_dcf.cpp` — DCF microbenchmark at the runtime widths
   (`p2rag_dcf_bench`).
+- `src/pir.{h,cpp}` — batch two-server DPF-PIR for the ciphertext store:
+  the public bucket layouts (cuckoo hashing with 3 hashes, B per k class
+  from `profiles/pir_buckets.json`), the user's exact-matching placement
+  and fetch flow, and the server's answer path.
 - `profiles/sim.py` — rank-only simulator of the selection levels.
 - `profiles/make_profiles.py` — regenerates `profiles/profiles.json`
   (fixed seeds, byte for byte); `--extra-n N1,N2` adds rows for other
@@ -89,8 +93,10 @@ composite-key width), both shuffle steps, compaction, the profile table,
 per-(qid, attempt) seed domains, k edges, forced-capacity restarts, an
 exhaustive-k sweep with branch counters (pivot hits, take-all, skip to
 final, all P2 buckets, restarts at each level), the data-owner import on a
-real-format corpus, and key release (the payload rows decrypt to the right
-documents). The validity gate has its
+real-format corpus, key release (the payload rows decrypt to the right
+documents), and the PIR batch fetch (every k class at N = 2^14 and 2^16,
+forced placement failure, and the refusal rules: one batch per accepted
+query, none after a reject). The validity gate has its
 own tests: the interval-arc identity (exhaustive on a small ring, at the
 2^64 wrap boundaries with the real 64-bit DCF), 10^4 honest queries,
 norm/coordinate boundary vectors, wrap attempts, the 2^34 e_n attack in a
@@ -127,7 +133,14 @@ byte (reject for queries outside the valid set or on public-input
 disagreement) followed on success by the k payload rows (w share, index
 share, K share) in a shared order. The user orders the rows by the
 reconstructed composite key w. `--q-file` takes query embeddings (float32
-rows, .npy or raw) instead of generating random queries. Import a
+rows, .npy or raw) instead of generating random queries. With `--meta` (a
+corpus meta.bin) the user fetches the k returned documents by a two-server
+DPF-PIR batch after each accepted query; a batch is answered once per
+query (bound to its qid) and never after a reject. Import a real corpus
+with `p2rag_dealer import --dir D --emb F --docs F --L bytes` (JSONL
+documents; the corpus is permuted and quantized; owner_map.jsonl maps the
+released index to the source id; re-encrypting an updated document needs a
+fresh K_j). Import a
 real corpus with `p2rag_dealer import --dir D --emb F --docs F --L bytes`
 (JSONL documents; the corpus is permuted and quantized; owner_map.jsonl
 maps the released index to the source id; re-encrypting an updated

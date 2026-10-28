@@ -43,7 +43,8 @@ CSV_FIELDS = [
     "bytes_level3", "bytes_final",
     "mat_created_mb", "mat_deleted_mb", "shm_peak_mb", "load1",
     "mem_avail_gb", "load1_peer", "mem_avail_gb_peer", "dealer_s", "regens",
-    "q_wall_ms",
+    "q_wall_ms", "pir_answer_ms", "pir_req_mb", "pir_ans_mb", "pir_keygen_ms",
+    "pir_transfer_ms", "pir_decode_ms", "pir_docs",
 ]
 
 CSV_FILE = None
@@ -275,6 +276,13 @@ def _write_rows(csvw, stats_files, verify_path, tag, git, cmd0, N, k,
                     "load1_peer": "", "mem_avail_gb_peer": "",
                     "dealer_s": dealer_s, "regens": regens,
                     "q_wall_ms": q_wall_ms,
+                    "pir_answer_ms": fld(st, "pir_answer_ns", 1e-6),
+                    "pir_req_mb": (st.get("pir_req_bytes", 0) or 0) / 2**20,
+                    "pir_ans_mb": (st.get("pir_ans_bytes", 0) or 0) / 2**20,
+                    "pir_keygen_ms": vrow.get("pir_keygen_ms", ""),
+                    "pir_transfer_ms": vrow.get("pir_transfer_ms", ""),
+                    "pir_decode_ms": vrow.get("pir_decode_ms", ""),
+                    "pir_docs": vrow.get("pir_docs", ""),
                 })
 
 
@@ -387,6 +395,7 @@ def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
                 f"--out {stats1}")
         cmdu = (f"{BIN}/p2rag_user --port0 {port_u0} --port1 {port_u1} "
                 f"--queries 1 --N {N} --k {k} --x-file {setup}/X.bin "
+                f"--meta {setup} --qid-start {qid} "
                 f"--out {verify} --seed {user_seed}")
         return cmd0, cmd1, cmdu
 
@@ -488,6 +497,8 @@ def main():
     ap.add_argument("--queries", type=int, default=1)
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--ties", action="store_true")
+    ap.add_argument("--setup", default="",
+                    help="use this setup dir instead of REPO_SETUP/N<N>")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -511,7 +522,7 @@ def main():
         csvw.writeheader()
 
     if args.kind == "single":
-        setup = ensure_setup(args.N, args.ties)
+        setup = args.setup if args.setup else ensure_setup(args.N, args.ties)
         bw = int(args.bw_mbps * 1e6 / 8) if args.bw_mbps > 0 else 0
         tag = args.tag or (f"single_N{args.N}_k{args.k}"
                            f"_t{args.threads}_d{args.delay_ms}"

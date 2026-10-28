@@ -138,6 +138,29 @@ void Transport::Recv(int expect_phase, void *buf, size_t len) {
     ShimWait(expect_phase, h.send_ts_ns, len);
 }
 
+int Transport::RecvEither(
+    int phase_a, void *buf_a, size_t len_a, int phase_b, void *buf_b, size_t cap_b, size_t *len_b) {
+    uint8_t hdr[kHeaderLen];
+    RecvAll(hdr, kHeaderLen);
+    FrameHeader h = GetHeader(hdr);
+    if (h.phase == (uint8_t)phase_a && h.len == (uint32_t)len_a) {
+        RecvAll(buf_a, len_a);
+        counters_[phase_a].bytes_recv += (int64_t)len_a;
+        counters_[phase_a].msgs_recv += 1;
+        return phase_a;
+    }
+    if (h.phase == (uint8_t)phase_b && h.len <= (uint32_t)cap_b) {
+        RecvAll(buf_b, h.len);
+        counters_[phase_b].bytes_recv += (int64_t)h.len;
+        counters_[phase_b].msgs_recv += 1;
+        *len_b = h.len;
+        return phase_b;
+    }
+    fprintf(stderr, "transport desync: phase %d len %u not one of the expected messages\n",
+        (int)h.phase, h.len);
+    exit(1);
+}
+
 void Transport::Exchange(int phase, const void *sbuf, size_t slen, void *rbuf, size_t rlen) {
     int64_t send_ts = NowNs();
     FrameHeader h;

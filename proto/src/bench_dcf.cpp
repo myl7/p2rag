@@ -96,5 +96,47 @@ int main(int argc, char **argv) {
     printf("eval,%d,1,%.1f,%zu\n", bits, ew.ns_per_call, (size_t)(1e9 / ew.ns_per_call));
     Res tw = ThroughputEvalW(bits, kw0.data(), 20000000);
     printf("eval,%d,%d,%.1f,%zu\n", bits, threads, tw.ns_per_call, tw.calls);
+
+    // DPF full-domain evaluation, both fss variants (this is the
+    // measurement that picks the variant the PIR path uses). Domain
+    // 2^dpf_bits, one key per variant.
+    int dpf_bits = (int)ArgInt(argc, argv, "--dpf-bits", 15);
+    if (dpf_bits >= kDpfMinBits && dpf_bits <= kDpfMaxBits) {
+        const size_t dom = (size_t)1 << dpf_bits;
+        const uint32_t alpha = (uint32_t)(dom / 3);
+        uint8_t seeds[2][16];
+        for (auto &row : seeds)
+            for (auto &b : row) b = 0x5a;
+        std::vector<uint8_t> kp(DpfKeyBytesPlain(dpf_bits)), kh(DpfKeyBytesHalfTree(dpf_bits));
+        {
+            uint8_t a0[700], a1[700];  // sized by the active variant
+            (void)a0;
+            (void)a1;
+        }
+        DpfGenPlainPairForBench(dpf_bits, alpha, seeds, kp.data(), kh.data());
+        std::vector<uint8_t> o0(dom), o1(dom);
+        printf("dpf,variant,threads,domain,ms_per_eval\n");
+        for (int v = 0; v < 2; v++) {
+            const char *name = v == 0 ? "plain" : "halftree";
+            const uint8_t *key = v == 0 ? kp.data() : kh.data();
+            if (v == 0) DpfEvalAllPlain(dpf_bits, 0, key, o0.data());
+            else DpfEvalAllHalfTree(dpf_bits, 0, key, o0.data());
+            if (v == 0) DpfEvalAllPlain(dpf_bits, 1, key, o1.data());
+            else DpfEvalAllHalfTree(dpf_bits, 1, key, o1.data());
+            size_t bad = 0;
+            for (size_t x = 0; x < dom; x++) {
+                uint8_t sum = (uint8_t)(o0[x] + o1[x]);
+                if (sum != (x == alpha ? 1u : 0u)) bad++;
+            }
+            const int64_t reps = std::max<int64_t>(1, (int64_t)(8e9 / ((int64_t)dom * 40)));
+            int64_t t0 = NowNs();
+            for (int64_t r = 0; r < reps; r++) {
+                if (v == 0) DpfEvalAllPlain(dpf_bits, 0, key, o0.data());
+                else DpfEvalAllHalfTree(dpf_bits, 0, key, o0.data());
+            }
+            double ms = (double)(NowNs() - t0) / 1e6 / reps;
+            printf("dpf,%s,%d,%zu,%.3f,recon_fails=%zu\n", name, threads, dom, ms, bad);
+        }
+    }
     return 0;
 }

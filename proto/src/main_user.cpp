@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "common.h"
+#include "dealer.h"
+#include "pir.h"
 #include "prng.h"
 #include "query.h"
 #include "store.h"
@@ -64,13 +66,18 @@ int main(int argc, char **argv) {
     uint32_t m = (uint32_t)ArgInt(argc, argv, "--m", kEmbdim);
     std::string q_file = ArgStr(argc, argv, "--q-file", "");
     std::string x_file = ArgStr(argc, argv, "--x-file", "");
+    std::string meta_file = ArgStr(argc, argv, "--meta", "");
+    uint32_t qid_start = (uint32_t)ArgInt(argc, argv, "--qid-start", 0);
     bool test_mode = ArgInt(argc, argv, "--test", 1) != 0;
     std::string out = ArgStr(argc, argv, "--out", "");
     if (port0 == 0 || port1 == 0 || N == 0 || k == 0 || (test_mode && x_file.empty())) {
         fprintf(stderr,
             "p2rag_user --host0 H --port0 P --host1 H --port1 P --N --k "
             "[--q-file F (float32 rows, .npy or raw)] [--queries Q] [--m 1024] "
-            "[--x-file F] [--test 0|1] [--out verify.jsonl] [--seed hex32]\n");
+            "[--x-file F] [--meta M] [--qid-start S] [--test 0|1] "
+            "[--out verify.jsonl] [--seed hex32]\n"
+            "--meta takes the corpus setup dir (public PIR salt); with it the "
+            "user fetches the documents by PIR after each query\n");
         return 1;
     }
     uint8_t seed[16];
@@ -92,6 +99,22 @@ int main(int argc, char **argv) {
     size_t x_bytes = (size_t)N * m * 8;
     if (test_mode) X = MapX(x_file, x_bytes);
     const uint64_t wmask = (1ull << (kScoreBits + CeilLog2(N) + 1)) - 1;
+    // Public corpus parameters for the PIR fetch (bucket salt, doc_len).
+    // --meta takes the corpus setup directory. Without it the user still
+    // runs queries but skips the fetch.
+    SetupMeta meta;
+    bool have_pir = false;
+    if (!meta_file.empty()) {
+        meta = LoadSetupMeta(meta_file);
+        if (meta.par.N != N) {
+            fprintf(stderr, "meta N %u, want %u\n", meta.par.N, N);
+            return 1;
+        }
+        have_pir = true;
+        // The DPF keys the user generates must expand under the same PRG
+        // keys the servers evaluate with (they travel in the setup meta).
+        DcfInit(reinterpret_cast<const uint8_t (*)[16]>(meta.prg_state));
+    }
 
     int fd0 = ConnectRetry(host0, port0, 600, 100);
     int fd1 = ConnectRetry(host1, port1, 600, 100);
@@ -102,6 +125,10 @@ int main(int argc, char **argv) {
 
     uint32_t mismatches_total = 0;
     uint32_t rejects = 0;
+    uint32_t pir_fails = 0;
+    // Per-query PIR randomness (DPF root seeds, dummy positions).
+    uint8_t pir_master[16];
+    PrfStream::DeriveKey(seed, 1, pir_master);
     std::vector<uint64_t> p(m), p0(m), p1(m);
     for (uint32_t q = 0; q < nq; q++) {
         if (q_file.empty()) {
@@ -201,17 +228,49 @@ int main(int argc, char **argv) {
                 if (hit != k) mism = N + 7;
             }
         }
+        // PIR fetch of the k returned documents (skipped without --meta).
+        PirTimings ptim;
+        std::vector<JsonlDoc> docs;
+        std::vector<uint32_t> unplaced;
+        bool pir_refused = false, pir_ok = true;
+        if (have_pir) {
+            std::vector<PirRow> pr(k);
+            for (uint32_t i = 0; i < k; i++) {
+                pr[i].j = rows[i].j;
+                pr[i].k_lo = rows[i].k_lo;
+                pr[i].k_hi = rows[i].k_hi;
+                pr[i].w = rows[i].w;
+            }
+            uint8_t pseed[16];
+            PrfStream::DeriveKey(pir_master, q, pseed);
+            pir_ok = PirFetch(qid_start + q, N, meta.doc_len, meta.pir_salt, pseed, pr, t0, t1,
+                &docs, &unplaced, &ptim, &pir_refused);
+            for (uint32_t i = 0; i < docs.size(); i++)
+                printf("  doc %u: id='%s' text[%zu]=%s...\n", i, docs[i].id.c_str(),
+                    docs[i].text.size(), docs[i].text.substr(0, 24).c_str());
+        }
+        if (!unplaced.empty())
+            printf("  PIR local error: %zu documents unplaced\n", unplaced.size());
+        if (pir_refused) {
+            printf("query %u: PIR REFUSED\n", q);
+            pir_fails++;
+        } else if (have_pir && !pir_ok) pir_fails++;
         mismatches_total += mism;
         JsonLine j;
         j.Add("query", (int64_t)q);
         j.Add("mismatches", (int64_t)mism);
+        j.Add("pir_docs", (int64_t)docs.size());
+        j.Add("pir_unplaced", (int64_t)unplaced.size());
+        j.Add("pir_keygen_ms", ptim.keygen_ms);
+        j.Add("pir_transfer_ms", ptim.transfer_ms);
+        j.Add("pir_decode_ms", ptim.decode_ms);
         printf("query %u: %s (%u mismatches)\n", q, mism == 0 ? "OK" : "FAIL", mism);
         for (uint32_t i = 0; i < k; i++)
             printf("  rank %u: j=%u w=%llu\n", i, rows[i].j, (unsigned long long)rows[i].w);
         if (outf != nullptr) fprintf(outf, "%s\n", j.Render().c_str());
     }
     if (outf != nullptr) fclose(outf);
-    printf(
-        "user done: %u queries, %u rejects, %u total mismatches\n", nq, rejects, mismatches_total);
-    return (mismatches_total == 0 && rejects == 0) ? 0 : 1;
+    printf("user done: %u queries, %u rejects, %u total mismatches, %u PIR failures\n", nq, rejects,
+        mismatches_total, pir_fails);
+    return (mismatches_total == 0 && rejects == 0 && pir_fails == 0) ? 0 : 1;
 }

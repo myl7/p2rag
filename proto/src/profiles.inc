@@ -19,3 +19,11 @@ inline constexpr SelProfileEntry kSelProfiles[] = {
 {1048576,17,100,{0,0,2},{256,128,16},{29220,1425,214},0.003,3,1163635,0.0177,14},
 {1048576,101,1024,{0,0,2},{256,128,32},{37758,4029,488},0.003,3,1373946,0.0163,14},
 };
+
+// PIR bucket count per k class, from proto/profiles/pir_buckets.json.
+// Entry: {kmin, kmax, buckets}.
+inline constexpr uint32_t kPirBucketClasses[][3] = {
+{1,16,112},
+{17,100,256},
+{101,1024,1536},
+};

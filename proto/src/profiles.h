@@ -38,4 +38,9 @@ const SelProfileEntry *SelProfiles();
 // Matching row, or nullptr when the table has no entry for (N, k).
 const SelProfileEntry *FindProfile(uint32_t N, uint32_t k);
 
+// PIR bucket count of the k class containing k (from the generated bucket
+// table, sourced from proto/profiles/pir_buckets.json); exits loudly when
+// k is outside every class.
+uint32_t PirBucketsFor(uint32_t k);
+
 }  // namespace p2rag

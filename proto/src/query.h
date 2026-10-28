@@ -27,6 +27,7 @@
 
 #include "dealer.h"
 #include "material.h"
+#include "pir.h"
 #include "transport.h"
 
 namespace p2rag {
@@ -53,6 +54,9 @@ struct QueryStats {
     int restarts = 0;
     int rejected = 0;  // query-validity gate rejections
     uint32_t k = 0;    // the request's k (set by the serving loop)
+    // PIR batch (filled when the connection's batch was answered).
+    int64_t pir_answer_ns = 0;
+    int64_t pir_req_bytes = 0, pir_ans_bytes = 0;
     size_t evals = 0;  // DCF evaluations used
     size_t provisioned_bytes = 0, used_bytes = 0;
     PhaseCounters ph[kNumPhases];
@@ -134,6 +138,23 @@ enum class ServeResult {
 ServeResult ServeUserQuery(int party, const CorpusShares &corpus, const uint64_t *K,
     const std::string &qdir, uint32_t qid, uint32_t attempts, Transport &user, Transport &peer,
     QueryStats *st_out);
+
+// The same serving core for an already-read request buffer (used by
+// ServeConnection, which reads query and PIR messages off one connection).
+ServeResult ServeQueryFromReq(int party, const CorpusShares &corpus, const uint64_t *K,
+    const std::string &qdir, uint32_t qid, uint32_t attempts, const uint8_t req[kUserRequestBytes],
+    Transport &user, Transport &peer, QueryStats *st_out);
+
+// Serves one user connection end to end: nq queries, each followed (after
+// an accepted query) by its PIR batch. Every incoming message is either a
+// query request or a PIR request; a PIR request is answered only when it
+// names the most recent accepted query and no batch was answered for it
+// yet - anything else (a second batch, a batch after a reject, a batch
+// before any query) is refused with a status byte and the connection stays
+// in sync. pir may be null (every batch is then refused).
+ServeResult ServeConnection(int party, const CorpusShares &corpus, const uint64_t *K,
+    const std::string &qdir, uint32_t qid_start, uint32_t nq, uint32_t attempts, PirService *pir,
+    Transport &user, Transport &peer, FILE *statsf);
 
 std::string StatsToJson(const QueryStats &st, int party, uint32_t query_idx, const QueryParams &qp);
 

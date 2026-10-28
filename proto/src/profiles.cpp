@@ -4,6 +4,9 @@
 
 #include <stddef.h>
 
+#include <stdio.h>
+#include <stdlib.h>
+
 namespace p2rag {
 
 #include "profiles.inc"
@@ -21,6 +24,13 @@ const SelProfileEntry *FindProfile(uint32_t N, uint32_t k) {
         if (e.N == N && k >= e.kmin && k <= e.kmax) return &e;
     }
     return nullptr;
+}
+
+uint32_t PirBucketsFor(uint32_t k) {
+    for (const auto &row : kPirBucketClasses)
+        if (k >= row[0] && k <= row[1]) return row[2];
+    fprintf(stderr, "no PIR bucket class for k=%u\n", k);
+    exit(1);
 }
 
 }  // namespace p2rag

@@ -1355,6 +1355,309 @@ void TestOwnerImport() {
     if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
 }
 
+// ---- PIR tests. ----
+
+// The user side of one batch: runs PirFetch against two in-process server
+// threads (each reads the request and answers from the store).
+struct PirE2e {
+    std::vector<JsonlDoc> docs;
+    std::vector<uint32_t> unplaced;
+    bool refused = false;
+    bool ok = false;
+};
+
+PirE2e PirRoundTrip(const std::string &dir, uint32_t N, uint32_t L, const uint8_t salt[16],
+    uint32_t qid, const std::vector<PirRow> &rows) {
+    PirE2e out;
+    PairRun u0, u1;
+    auto server = [&](int party, Transport *tp) {
+        PirService svc(party, dir, N, L, salt);
+        const PirLayout &lay = svc.LayoutFor((uint32_t)rows.size());
+        std::vector<uint8_t> buf(PirRequestBytes(lay));
+        tp->Recv(kPhPir, buf.data(), buf.size());
+        int64_t ans_ns = 0, bytes_out = 0;
+        svc.AnswerFrom(buf.data(), buf.size(), (uint32_t)rows.size(), *tp, &ans_ns, &bytes_out);
+    };
+    std::thread t0(server, 0, u0.t0.get());
+    std::thread t1(server, 1, u1.t0.get());
+    PirTimings tim;
+    uint8_t seed[16];
+    OsRandom(seed, 16);
+    out.ok = PirFetch(
+        qid, N, L, salt, seed, rows, *u0.t1, *u1.t1, &out.docs, &out.unplaced, &tim, &out.refused);
+    t0.join();
+    t1.join();
+    return out;
+}
+
+// Documents of the synthetic corpus (the derivation the setup uses).
+std::string SyntheticTextOf(const uint8_t seed[16], uint32_t j, uint32_t L) {
+    uint8_t tseed0[16], tseed[16];
+    PrfStream::DeriveKey(seed, 10, tseed0);
+    PrfStream::DeriveKey(tseed0, j, tseed);
+    std::string text;
+    GenSyntheticText(tseed, L - kDocHeaderBytes, &text);
+    return text;
+}
+
+// N = 2^14 and 2^16, every k class including k = 1: run one e2e query per
+// k, fetch the k documents by PIR, and check every returned plaintext
+// equals the document.
+void TestPirFetch() {
+    int bad = 0;
+    for (uint32_t N : {1u << 14, 1u << 16}) {
+        char tmpl[] = "/dev/shm/p2rag-impl-pir-XXXXXX";
+        std::string dir = mkdtemp(tmpl);
+        uint8_t seed[16] = {41, 41, 41, 41};
+        const uint32_t L = 256;
+        DealerSetup(dir, N, kEmbdim, 0, L, seed);
+        E2eCtx ctx;
+        ctx.setup_dir = dir;
+        ctx.meta = LoadSetupMeta(dir);
+        EnsureDcfInit(ctx.meta);
+        std::vector<uint64_t> ksh[2];
+        for (int pr = 0; pr < 2; pr++) {
+            std::string kd =
+                ReadFileBytes(dir + "/s" + std::to_string(pr) + "/K.bin", (size_t)N * 16);
+            ksh[pr].resize((size_t)N * 2);
+            memcpy(ksh[pr].data(), kd.data(), kd.size());
+        }
+        const uint32_t kmax = N / 32 > 1024 ? 1024 : N / 32;
+        for (uint32_t k : {1u, 16u, 17u, 100u, 101u, kmax}) {
+            QueryParams qp = QueryParams::FromProfile(N, k);
+            uint8_t qseed[16];
+            PrfStream(seed).Bytes((uint64_t)(N + k) * 16, 16, qseed);
+            std::vector<uint64_t> pl0, pl1;
+            int restarts = 0;
+            bool r = RunE2e(
+                ctx, N, k, {qp, qp, qp, qp}, 500, qseed, &restarts, nullptr, nullptr, &pl0, &pl1);
+            if (!r) {
+                printf("pir fetch N=%u k=%u: e2e query failed\n", N, k);
+                bad++;
+                continue;
+            }
+            std::vector<PirRow> rows;
+            for (const ReleasedRow &rr : ReleasedRows(pl0, pl1, k, N))
+                rows.push_back({rr.j, rr.k_lo, rr.k_hi, rr.w});
+            PirE2e e = PirRoundTrip(dir, N, L, ctx.meta.pir_salt, 500, rows);
+            if (e.refused || e.unplaced.size() != 0 || e.docs.size() != k) {
+                printf("pir fetch N=%u k=%u: refused=%d unplaced=%zu docs=%zu/%u\n", N, k,
+                    (int)e.refused, e.unplaced.size(), e.docs.size(), k);
+                bad++;
+                continue;
+            }
+            int dbad = 0;
+            for (uint32_t i = 0; i < k; i++) {
+                if (e.docs[i].text != SyntheticTextOf(seed, rows[i].j, L)) {
+                    dbad++;
+                    if (dbad <= 3)
+                        printf("  mismatch row %u: j=%u (fresh %u) got '%s' want '%s'\n", i,
+                            rows[i].j, ReleasedRows(pl0, pl1, k, N)[i].j,
+                            e.docs[i].text.substr(0, 16).c_str(),
+                            SyntheticTextOf(seed, rows[i].j, L).substr(0, 16).c_str());
+                }
+            }
+            if (dbad) {
+                printf("pir fetch N=%u k=%u: %d documents mismatch\n", N, k, dbad);
+                bad += dbad;
+            }
+        }
+        printf("pir fetch N=%u: all k classes checked\n", N);
+        std::string cmd = "rm -rf " + dir;
+        if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+    }
+    CHECK(bad == 0);
+    printf("pir fetch (N=2^14,2^16; k=1,16,17,100,101,kmax): %d failures -> %s\n", bad,
+        bad == 0 ? "ok" : "FAIL");
+}
+
+// Forced cuckoo failure: duplicate indices make the exact matching leave
+// the duplicates unplaced (their candidate buckets collide); the request
+// still has the same shape and the user reports the local error.
+void TestPirForcedFailure() {
+    const uint32_t N = 1u << 14, L = 256;
+    char tmpl[] = "/dev/shm/p2rag-impl-pirf-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    uint8_t seed[16] = {43, 43, 43, 43};
+    DealerSetup(dir, N, kEmbdim, 0, L, seed);
+    E2eCtx ctx;
+    ctx.setup_dir = dir;
+    ctx.meta = LoadSetupMeta(dir);
+    EnsureDcfInit(ctx.meta);
+    std::vector<uint64_t> ksh[2];
+    for (int pr = 0; pr < 2; pr++) {
+        std::string kd = ReadFileBytes(dir + "/s" + std::to_string(pr) + "/K.bin", (size_t)N * 16);
+        ksh[pr].resize((size_t)N * 2);
+        memcpy(ksh[pr].data(), kd.data(), kd.size());
+    }
+    // The placer itself on a crafted graph: four indices whose candidates
+    // live in three buckets cannot all be placed.
+    {
+        std::vector<uint32_t> idx = {0, 1, 2, 3};
+        std::vector<uint32_t> cand = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2};
+        std::vector<int32_t> match;
+        std::vector<uint32_t> unplaced = PirPlace(idx, cand, 3, &match);
+        CHECK(unplaced.size() == 1);
+        int placed = 0;
+        for (int32_t m : match) placed += m >= 0;
+        CHECK(placed == 3);
+        printf("pir forced failure (placer): %zu unplaced of 4 -> %s\n", unplaced.size(),
+            unplaced.size() == 1 ? "ok" : "FAIL");
+    }
+    // Full fetch with the same document four times: its three candidate
+    // buckets hold at most three of the rows, so the fourth reports the
+    // local error; the request shape is unchanged (the server answers it
+    // normally) and the placed copies decrypt. Each row carries the full
+    // reconstructed key (PirFetch decrypts per row).
+    {
+        const uint32_t j0 = 77;
+        const uint64_t klo = ksh[0][(size_t)j0 * 2] + ksh[1][(size_t)j0 * 2];
+        const uint64_t khi = ksh[0][(size_t)j0 * 2 + 1] + ksh[1][(size_t)j0 * 2 + 1];
+        std::vector<PirRow> rows(4, PirRow{j0, klo, khi, 0});
+        PirE2e e = PirRoundTrip(dir, N, L, ctx.meta.pir_salt, 9, rows);
+        CHECK(!e.refused);
+        CHECK(e.unplaced.size() == 1);
+        CHECK(e.docs.size() == 3);
+        int dbad = 0;
+        for (const JsonlDoc &d : e.docs)
+            if (d.text != SyntheticTextOf(seed, j0, L)) dbad++;
+        CHECK(dbad == 0);
+        printf("pir forced failure (duplicated index): refused=%d unplaced=%zu docs=%zu -> %s\n",
+            (int)e.refused, e.unplaced.size(), e.docs.size(),
+            !e.refused && e.unplaced.size() == 1 && e.docs.size() == 3 && dbad == 0 ? "ok"
+                                                                                    : "FAIL");
+    }
+    std::string cmd = "rm -rf " + dir;
+    if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+}
+
+// The refusal rules over a real connection: a second batch for the same
+// qid and a batch after a rejected query are refused; honest batches are
+// answered; the next query on the same connection works throughout.
+void TestPirRefusal() {
+    const uint32_t N = 1024, L = 256;
+    char tmpl[] = "/dev/shm/p2rag-impl-pirr-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    uint8_t seed[16] = {47, 47, 47, 47};
+    DealerSetup(dir, N, kEmbdim, 0, L, seed);
+    E2eCtx ctx;
+    ctx.setup_dir = dir;
+    ctx.meta = LoadSetupMeta(dir);
+    EnsureDcfInit(ctx.meta);
+    const QueryParams qp = QueryParams::FromProfile(N, 16);
+    for (uint32_t qid = 0; qid < 3; qid++)
+        for (uint32_t att = 0; att < 3; att++) DealerMaterial(dir, qp, qid, att, seed, nullptr);
+    std::vector<uint64_t> ksh[2];
+    for (int pr = 0; pr < 2; pr++) {
+        std::string kd = ReadFileBytes(dir + "/s" + std::to_string(pr) + "/K.bin", (size_t)N * 16);
+        ksh[pr].resize((size_t)N * 2);
+        memcpy(ksh[pr].data(), kd.data(), kd.size());
+    }
+    std::vector<uint64_t> honest(kEmbdim), attack(kEmbdim, 0);
+    GenQueryFixed((const uint8_t *)"pir-refusal-q", kEmbdim, honest.data());
+    attack[0] = 1ull << 34;
+    PairRun peer, u0, u1;
+    std::atomic<bool> ok0{true}, ok1{true};
+    auto srv = [&](int party, Transport *user, Transport *peert, std::atomic<bool> &ok) {
+        CorpusShares s(party, N, kEmbdim, dir, 4);
+        PirService pir(party, dir, N, L, ctx.meta.pir_salt);
+        if (ServeConnection(party, s, ksh[party].data(), dir, 0, 3, 3, &pir, *user, *peert,
+                nullptr) != ServeResult::kServed)
+            ok = false;
+    };
+    std::thread t0(srv, 0, u0.t0.get(), peer.t0.get(), std::ref(ok0));
+    std::thread t1(srv, 1, u1.t0.get(), peer.t1.get(), std::ref(ok1));
+    std::mt19937_64 rng(1234);
+    auto SharesOf = [&](const std::vector<uint64_t> &p) {
+        std::vector<uint64_t> p0(kEmbdim), p1(kEmbdim);
+        for (int t = 0; t < kEmbdim; t++) p0[t] = rng();
+        for (int t = 0; t < kEmbdim; t++) p1[t] = p[t] - p0[t];
+        return std::make_pair(p0, p1);
+    };
+    auto SendReq = [&](const std::vector<uint64_t> &p, uint32_t k) {
+        auto pr = SharesOf(p);
+        std::vector<uint8_t> req(4 + (size_t)kEmbdim * 8);
+        memcpy(req.data(), &k, 4);
+        memcpy(req.data() + 4, pr.first.data(), (size_t)kEmbdim * 8);
+        u0.t1->Send(kPhUser, req.data(), req.size());
+        memcpy(req.data() + 4, pr.second.data(), (size_t)kEmbdim * 8);
+        u1.t1->Send(kPhUser, req.data(), req.size());
+    };
+    auto ReadStatus = [&]() {
+        uint8_t s0 = 9, s1 = 9;
+        u0.t1->Recv(kPhUser, &s0, 1);
+        u1.t1->Recv(kPhUser, &s1, 1);
+        return std::make_pair(s0, s1);
+    };
+    auto ReadPayload = [&]() {
+        std::vector<uint64_t> pl((size_t)16 * 4);
+        u0.t1->Recv(kPhUser, pl.data(), (size_t)16 * 4 * 8);
+        u1.t1->Recv(kPhUser, pl.data(), (size_t)16 * 4 * 8);
+        return pl;
+    };
+    const uint32_t B = PirBucketsFor(16);
+    // A well-formed batch for qid: random positions, correct sizes.
+    auto SendBatch = [&](uint32_t qid) {
+        const uint32_t Nl = N;
+        const PirLayout lay = PirLayout::Build(Nl, B, ctx.meta.pir_salt);
+        const size_t req_bytes = PirRequestBytes(lay);
+        std::vector<uint8_t> req(req_bytes);
+        memcpy(req.data(), &qid, 4);
+        PrfStream kseed((const uint8_t *)"pir-refusal-key0");
+        size_t off = 4;
+        for (uint32_t b = 0; b < B; b++) {
+            uint8_t seeds[32];
+            kseed.Bytes((uint64_t)b * 32, 32, seeds);
+            DpfGen(lay.dom_bits[b], 0, (const uint8_t (*)[16])seeds, req.data() + off,
+                req.data() + off);
+            off += DpfKeyBytes(lay.dom_bits[b]);
+        }
+        u0.t1->Send(kPhPir, req.data(), req.size());
+        u1.t1->Send(kPhPir, req.data(), req.size());
+    };
+    auto BatchStatus = [&]() {
+        uint8_t s0 = 9, s1 = 9;
+        u0.t1->Recv(kPhPir, &s0, 1);
+        u1.t1->Recv(kPhPir, &s1, 1);
+        return std::make_pair(s0, s1);
+    };
+    auto DrainBlocks = [&]() {
+        std::vector<uint8_t> blk((size_t)B * (L + 16));
+        u0.t1->Recv(kPhPir, blk.data(), blk.size());
+        u1.t1->Recv(kPhPir, blk.data(), blk.size());
+    };
+    int failures = 0;
+    // q0 accepted, batch answered, second batch refused.
+    SendReq(honest, 16);
+    if (ReadStatus() != std::make_pair(kReplyOk, kReplyOk)) failures++;
+    ReadPayload();
+    SendBatch(0);
+    if (BatchStatus() != std::make_pair((uint8_t)0, (uint8_t)0)) failures++;
+    DrainBlocks();
+    SendBatch(0);
+    if (BatchStatus() != std::make_pair((uint8_t)1, (uint8_t)1)) failures++;
+    // q1 rejected (attack vector); a batch for it is refused.
+    SendReq(attack, 16);
+    if (ReadStatus() != std::make_pair(kReplyReject, kReplyReject)) failures++;
+    SendBatch(1);
+    if (BatchStatus() != std::make_pair((uint8_t)1, (uint8_t)1)) failures++;
+    // q2 honest works and its batch is answered.
+    SendReq(honest, 16);
+    if (ReadStatus() != std::make_pair(kReplyOk, kReplyOk)) failures++;
+    ReadPayload();
+    SendBatch(2);
+    if (BatchStatus() != std::make_pair((uint8_t)0, (uint8_t)0)) failures++;
+    DrainBlocks();
+    t0.join();
+    t1.join();
+    CHECK(ok0 && ok1);
+    CHECK(failures == 0);
+    printf("pir refusal rules (second batch, after reject): %d failures -> %s\n", failures,
+        failures == 0 && ok0 && ok1 ? "ok" : "FAIL");
+    std::string cmd = "rm -rf " + dir;
+    if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+}
+
 }  // namespace
 
 namespace {
@@ -1659,20 +1962,25 @@ int main(int argc, char **argv) {
         DcfInit(keys);
     }
     if (!getenv("P2RAG_TIE_ONLY")) {
-        TestGadget();
-        TestCompositeKeyOrder();
-        TestShuffle();
-        TestCompact();
-        TestIntervalIdentity();
-        TestDcf64Edges();
-        TestProfiles();
-        TestSeedDomains();
-        TestE2e();
-        TestValidityGate();
-        TestPlaintextAttack();
-        TestServeE2E();
-        TestSyntheticStore();
-        TestOwnerImport();
+        if (!getenv("P2RAG_F4_ONLY")) {
+            TestGadget();
+            TestCompositeKeyOrder();
+            TestShuffle();
+            TestCompact();
+            TestIntervalIdentity();
+            TestDcf64Edges();
+            TestProfiles();
+            TestSeedDomains();
+            TestE2e();
+            TestValidityGate();
+            TestPlaintextAttack();
+            TestServeE2E();
+            TestSyntheticStore();
+            TestOwnerImport();
+        }
+        TestPirFetch();
+        TestPirForcedFailure();
+        TestPirRefusal();
     }
     TestRestartHarness();
     TestTieExhaustive();

@@ -32,6 +32,7 @@ enum PhaseId {
     kPhLevel3 = 10,  // selection level 3
     kPhFinal = 11,   // final all-pairs stage
     kPhOut = 12,     // payload to user (outside server timing)
+    kPhPir = 13,     // PIR batch request/answer on the user connection
 };
 constexpr int kNumPhases = 16;
 
@@ -59,6 +60,14 @@ public:
     // Receives one framed message of exactly `len` payload bytes; asserts the
     // phase tag matches.
     void Recv(int expect_phase, void *buf, size_t len);
+
+    // Receives one framed message that is either phase_a with exactly len_a
+    // bytes or phase_b with at most cap_b bytes (its true length is
+    // returned in *len_b). Returns the phase of the message received. Used
+    // at the query/PIR boundary of the user connection, where the next
+    // message may be either kind.
+    int RecvEither(int phase_a, void *buf_a, size_t len_a, int phase_b, void *buf_b, size_t cap_b,
+        size_t *len_b);
 
     // Full-duplex exchange: sends one framed message while concurrently
     // receiving the peer's framed message (same phase). Both directions are

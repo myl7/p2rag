@@ -1,0 +1,5 @@
+[
+ {"kmin": 1, "kmax": 16, "buckets": 112},
+ {"kmin": 17, "kmax": 100, "buckets": 256},
+ {"kmin": 101, "kmax": 1024, "buckets": 1536}
+]

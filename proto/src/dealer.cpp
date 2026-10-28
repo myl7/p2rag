@@ -135,7 +135,7 @@ void MaskPool(
 }
 
 void WriteMeta(const std::string &dir, const SetupMeta &meta) {
-    std::vector<uint8_t> buf(4 + 4 + 4 + 4 + 4 + 4 + 16 + 16 + 16 + 64);
+    std::vector<uint8_t> buf(4 + 4 + 4 + 4 + 4 + 4 + 16 + 16 + 16 + 16 + 64);
     uint32_t magic = kMetaMagic;
     memcpy(buf.data(), &magic, 4);
     memcpy(buf.data() + 4, &meta.par.N, 4);
@@ -146,7 +146,8 @@ void WriteMeta(const std::string &dir, const SetupMeta &meta) {
     memcpy(buf.data() + 24, meta.seed_x, 16);
     memcpy(buf.data() + 40, meta.seed_b0, 16);
     memcpy(buf.data() + 56, meta.seed_b1, 16);
-    memcpy(buf.data() + 72, meta.prg_state, 64);
+    memcpy(buf.data() + 72, meta.pir_salt, 16);
+    memcpy(buf.data() + 88, meta.prg_state, 64);
     WriteFileBytes(dir + "/meta.bin", buf.data(), buf.size());
 }
 
@@ -177,7 +178,7 @@ void EnsureDcfInit(const SetupMeta &meta) {
 
 SetupMeta LoadSetupMeta(const std::string &dir) {
     std::string data = ReadFileBytes(dir + "/meta.bin", 4096);
-    if (data.size() < 136) {
+    if (data.size() < 152) {
         fprintf(stderr, "bad setup meta size in %s\n", dir.c_str());
         exit(1);
     }
@@ -195,7 +196,8 @@ SetupMeta LoadSetupMeta(const std::string &dir) {
     memcpy(meta.seed_x, data.data() + 24, 16);
     memcpy(meta.seed_b0, data.data() + 40, 16);
     memcpy(meta.seed_b1, data.data() + 56, 16);
-    memcpy(meta.prg_state, data.data() + 72, 64);
+    memcpy(meta.pir_salt, data.data() + 72, 16);
+    memcpy(meta.prg_state, data.data() + 88, 64);
     return meta;
 }
 
@@ -368,6 +370,7 @@ void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, uint3
     uint8_t prg_seed[16];
     PrfStream::DeriveKey(seed, 4, prg_seed);
     PrfStream(prg_seed).Bytes(0, 64, meta.prg_state);
+    PrfStream::DeriveKey(seed, 11, meta.pir_salt);
     WriteMeta(dir, meta);
 
     // Tie modes: 1 = N/64 distinct (cyclic), 2 = N/16 distinct (cyclic),
@@ -455,6 +458,7 @@ void DealerImport(const std::string &dir, const std::string &emb_path, const std
     uint8_t prg_seed[16];
     PrfStream::DeriveKey(seed, 4, prg_seed);
     PrfStream(prg_seed).Bytes(0, 64, meta.prg_state);
+    PrfStream::DeriveKey(seed, 11, meta.pir_salt);
     WriteMeta(dir, meta);
     WriteShareFiles(
         dir, meta, [&](uint32_t j, uint64_t *x) { memcpy(x, &xq[(size_t)j * m], (size_t)m * 8); });

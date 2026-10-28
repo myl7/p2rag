@@ -779,10 +779,16 @@ QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E,
 ServeResult ServeUserQuery(int party, const CorpusShares &corpus, const uint64_t *K,
     const std::string &qdir, uint32_t qid, uint32_t attempts, Transport &user, Transport &peer,
     QueryStats *st_out) {
-    const uint32_t N = corpus.N();
     // One request per query; p is kept for every attempt of this query.
     uint8_t req[kUserRequestBytes];
     user.Recv(kPhUser, req, sizeof(req));
+    return ServeQueryFromReq(party, corpus, K, qdir, qid, attempts, req, user, peer, st_out);
+}
+
+ServeResult ServeQueryFromReq(int party, const CorpusShares &corpus, const uint64_t *K,
+    const std::string &qdir, uint32_t qid, uint32_t attempts, const uint8_t req[kUserRequestBytes],
+    Transport &user, Transport &peer, QueryStats *st_out) {
+    const uint32_t N = corpus.N();
     uint32_t k = 0;
     memcpy(&k, req, 4);
     std::vector<uint64_t> p_share(kEmbdim);
@@ -863,6 +869,88 @@ ServeResult ServeUserQuery(int party, const CorpusShares &corpus, const uint64_t
     return ServeResult::kServed;
 }
 
+ServeResult ServeConnection(int party, const CorpusShares &corpus, const uint64_t *K,
+    const std::string &qdir, uint32_t qid_start, uint32_t nq, uint32_t attempts, PirService *pir,
+    Transport &user, Transport &peer, FILE *statsf) {
+    // PIR request cap: the largest class is 1536 buckets of <= 20-bit
+    // domains (keys <= 672 B each), about 1 MB; the true length comes from
+    // the frame header.
+    constexpr size_t kPirCap = 2u << 20;
+    std::vector<uint8_t> pir_buf(kPirCap);
+    uint8_t req[kUserRequestBytes];
+    // One message pump: every incoming frame is a query request or a PIR
+    // request. A PIR request is answerable only while the most recent
+    // accepted query has no batch answered yet; everything else is refused
+    // with a status byte.
+    uint32_t q = 0;
+    bool have_req = false;
+    uint32_t pending_qid = 0, pending_k = 0;
+    QueryStats st;  // stats of the pending query
+    // st_row_open: an accepted query whose PIR story is still open.
+    // st_row_dirty: st holds a query whose row has not been written yet.
+    bool st_row_open = false, st_row_dirty = false;
+    auto FlushRow = [&](uint32_t idx) {
+        if (!st_row_dirty) return;
+        st_row_dirty = false;
+        if (statsf == nullptr || st.k == 0) return;
+        fprintf(statsf, "%s\n",
+            StatsToJson(st, party, idx, QueryParams::FromProfile(corpus.N(), st.k)).c_str());
+    };
+    auto RefusePir = [&]() {
+        uint8_t refuse = 1;
+        user.Send(kPhPir, &refuse, 1);
+        fprintf(stderr, "[srv%d] refused PIR batch\n", party);
+    };
+    while (q < nq || st_row_open || st_row_dirty) {
+        if (have_req) {
+            FlushRow(q - 1);  // the previous query's row, if still open
+            const uint32_t qid = qid_start + q;
+            st = QueryStats();
+            const ServeResult rc =
+                ServeQueryFromReq(party, corpus, K, qdir, qid, attempts, req, user, peer, &st);
+            q++;
+            have_req = false;
+            if (rc == ServeResult::kRestartExhausted) return rc;
+            if (rc == ServeResult::kFatal) return rc;
+            // An accepted query opens its PIR story; a rejected one is
+            // complete immediately.
+            st_row_open = st.rejected == 0;
+            st_row_dirty = true;
+            pending_qid = qid;
+            pending_k = st.k;
+            if (!st_row_open) FlushRow(q - 1);
+            continue;
+        }
+        // Wait for one message: the next query request, or a PIR batch.
+        size_t pir_len = 0;
+        const int got =
+            user.RecvEither(kPhUser, req, sizeof(req), kPhPir, pir_buf.data(), kPirCap, &pir_len);
+        if (got == kPhUser) {
+            if (q >= nq) return ServeResult::kServed;  // past --queries
+            have_req = true;
+            continue;
+        }
+        uint32_t req_qid = 0;
+        if (pir_len >= 4) memcpy(&req_qid, pir_buf.data(), 4);
+        // Answerable: an accepted query whose batch is still open, named
+        // by the request. Anything else is refused.
+        if (st_row_open && pir != nullptr && req_qid == pending_qid) {
+            int64_t ans_ns = 0, bytes_out = 0;
+            pir->AnswerFrom(pir_buf.data(), pir_len, pending_k, user, &ans_ns, &bytes_out);
+            st.pir_answer_ns = ans_ns;
+            st.pir_req_bytes = (int64_t)pir_len;
+            st.pir_ans_bytes = bytes_out;
+            fprintf(stderr, "[srv%d] PIR batch of q%u answered in %.1f ms\n", party, q - 1,
+                (double)ans_ns / 1e6);
+            st_row_open = false;
+            FlushRow(q - 1);
+        } else {
+            RefusePir();
+        }
+    }
+    return ServeResult::kServed;
+}
+
 std::string StatsToJson(
     const QueryStats &st, int party, uint32_t query_idx, const QueryParams &qp) {
     JsonLine j;
@@ -890,6 +978,9 @@ std::string StatsToJson(
     j.Add("final_wait_ns", st.final_wait_ns);
     j.Add("restarts", (int64_t)st.restarts);
     j.Add("rejected", (int64_t)st.rejected);
+    j.Add("pir_answer_ns", st.pir_answer_ns);
+    j.Add("pir_req_bytes", st.pir_req_bytes);
+    j.Add("pir_ans_bytes", st.pir_ans_bytes);
     j.Add("evals", (int64_t)st.evals);
     j.Add("rounds_total",
         (int64_t)(st.rounds[kPhDot] + st.rounds[kPhShuffle] + st.rounds[kPhLevel1] +

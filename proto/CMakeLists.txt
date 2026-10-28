@@ -27,6 +27,7 @@ set(P2RAG_CORE_SRC
   src/prng.cpp
   src/transport.cpp
   src/store.cpp
+  src/pir.cpp
   src/profiles.cpp
   src/material.cpp
   src/dealer.cpp
