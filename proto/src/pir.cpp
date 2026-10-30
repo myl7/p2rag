@@ -28,16 +28,29 @@ namespace p2rag {
 
 namespace {
 
-// Layout cache for the user side (the server caches per class in
+// Layout cache for the user side (the server holds its layouts in
 // PirService). Keyed by (N, B, salt).
-PirLayout &UserLayout(uint32_t N, uint32_t B, const uint8_t salt[16]) {
+std::map<std::string, PirLayout> &UserLayoutCache() {
     static std::map<std::string, PirLayout> cache;
+    return cache;
+}
+
+std::string UserLayoutKey(uint32_t N, uint32_t B, const uint8_t salt[16]) {
     std::string key = std::to_string(N) + ":" + std::to_string(B) + ":";
     key.append((const char *)salt, 16);
+    return key;
+}
+
+PirLayout &UserLayout(uint32_t N, uint32_t B, const uint8_t salt[16]) {
+    std::map<std::string, PirLayout> &cache = UserLayoutCache();
+    const std::string key = UserLayoutKey(N, B, salt);
     auto it = cache.find(key);
     if (it == cache.end()) it = cache.emplace(key, PirLayout::Build(N, B, salt)).first;
     return it->second;
 }
+
+constexpr uint32_t kLayoutMagic = 0x4c503250;  // "P2PL"
+constexpr uint32_t kLayoutVersion = 1;
 
 }  // namespace
 
@@ -101,6 +114,76 @@ uint32_t PirLayout::PositionOf(uint32_t b, uint32_t j) const {
     return (uint32_t)(std::lower_bound(begin, end, j) - begin);
 }
 
+bool PirLayout::Save(const std::string &path, uint32_t N, const uint8_t salt[16]) const {
+    const std::string tmp = path + ".tmp" + std::to_string(getpid());
+    FILE *f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) return false;
+    const uint32_t hdr[4] = {kLayoutMagic, kLayoutVersion, N, B};
+    bool ok = fwrite(hdr, sizeof(hdr), 1, f) == 1 && fwrite(salt, 16, 1, f) == 1 &&
+        fwrite(counts.data(), 4, counts.size(), f) == counts.size() &&
+        fwrite(docs.data(), 4, docs.size(), f) == docs.size();
+    ok = fclose(f) == 0 && ok;
+    // Rename last, so a reader never sees a partial file.
+    if (ok) ok = rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok) unlink(tmp.c_str());
+    return ok;
+}
+
+bool PirLayout::Load(
+    const std::string &path, uint32_t N, uint32_t B, const uint8_t salt[16], PirLayout *out) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    uint32_t hdr[4];
+    uint8_t fsalt[16];
+    PirLayout lay;
+    lay.B = B;
+    lay.counts.resize(B);
+    lay.docs.resize((size_t)N * 3);
+    bool ok = fread(hdr, sizeof(hdr), 1, f) == 1 && fread(fsalt, 16, 1, f) == 1 &&
+        hdr[0] == kLayoutMagic && hdr[1] == kLayoutVersion && hdr[2] == N && hdr[3] == B &&
+        memcmp(fsalt, salt, 16) == 0 && fread(lay.counts.data(), 4, B, f) == B &&
+        fread(lay.docs.data(), 4, lay.docs.size(), f) == lay.docs.size();
+    fclose(f);
+    if (!ok) return false;
+    lay.offsets.assign(B + 1, 0);
+    for (uint32_t b = 0; b < B; b++) lay.offsets[b + 1] = lay.offsets[b] + lay.counts[b];
+    if (lay.offsets[B] != (uint32_t)lay.docs.size()) return false;
+    lay.dom_bits.assign(B, 1);
+    for (uint32_t b = 0; b < B; b++) {
+        int bits = 1;
+        while ((1u << bits) < lay.counts[b]) bits++;
+        lay.dom_bits[b] = bits;
+    }
+    *out = std::move(lay);
+    return true;
+}
+
+double PirPrepareUserLayout(
+    uint32_t N, uint32_t B, const uint8_t salt[16], const std::string &cache_dir, bool *built) {
+    const int64_t t0 = NowNs();
+    std::map<std::string, PirLayout> &cache = UserLayoutCache();
+    const std::string key = UserLayoutKey(N, B, salt);
+    *built = false;
+    if (cache.count(key) == 0) {
+        PirLayout lay;
+        std::string path;
+        if (!cache_dir.empty()) {
+            char hex[33];
+            for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", salt[i]);
+            path = cache_dir + "/pirlayout-" + std::to_string(N) + "-" + std::to_string(B) + "-" +
+                hex + ".bin";
+        }
+        if (path.empty() || !PirLayout::Load(path, N, B, salt, &lay)) {
+            lay = PirLayout::Build(N, B, salt);
+            *built = true;
+            if (!path.empty() && !lay.Save(path, N, salt))
+                fprintf(stderr, "cannot write the layout cache %s\n", path.c_str());
+        }
+        cache.emplace(key, std::move(lay));
+    }
+    return (double)(NowNs() - t0) / 1e6;
+}
+
 size_t PirRequestBytes(const PirLayout &lay) {
     size_t n = 4;
     for (uint32_t b = 0; b < lay.B; b++) n += DpfKeyBytes(lay.dom_bits[b]);
@@ -155,6 +238,8 @@ bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16]
     const uint32_t k = (uint32_t)rows.size();
     const uint32_t B = PirBucketsFor(k);
     const PirLayout &lay = UserLayout(N, B, salt);
+    // Key generation time: placement, positions and the DPF keys.
+    int64_t t0 = NowNs();
     std::vector<uint32_t> idx(k);
     for (uint32_t i = 0; i < k; i++) idx[i] = rows[i].j;
     std::vector<uint32_t> cand((size_t)k * 3);
@@ -193,7 +278,6 @@ bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16]
     }
 
     // Key generation: one DPF key pair per bucket.
-    int64_t t0 = NowNs();
     const size_t req_bytes = PirRequestBytes(lay);
     std::vector<uint8_t> req(req_bytes), req1(req_bytes);
     memcpy(req.data(), &qid, 4);
@@ -297,6 +381,20 @@ PirService::PirService(
         fprintf(stderr, "cannot mmap %s\n", path);
         exit(1);
     }
+    // Every class the table supports for N gets its layout now.
+    const int64_t t0 = NowNs();
+    for (size_t i = 0; i < SelProfileCount(); i++) {
+        const SelProfileEntry &e = SelProfiles()[i];
+        if (e.N != N) continue;
+        const uint32_t B = PirBucketsFor(e.kmin);
+        if (impl_->layouts.count(B) == 0)
+            impl_->layouts.emplace(B, PirLayout::Build(N, B, impl_->salt));
+    }
+    layout_build_ms_ = (double)(NowNs() - t0) / 1e6;
+}
+
+size_t PirService::layout_count() const {
+    return impl_->layouts.size();
 }
 
 PirService::~PirService() {
@@ -325,13 +423,17 @@ std::vector<size_t> KeyOffsets(const PirLayout &lay) {
 
 }  // namespace
 
-void PirService::AnswerFrom(const uint8_t *req, size_t req_len, uint32_t k, Transport &user,
+bool PirService::AnswerFrom(const uint8_t *req, size_t req_len, uint32_t k, Transport &user,
     int64_t *answer_ns, int64_t *bytes_out) {
     const PirLayout &lay = LayoutFor(k);
     const std::vector<size_t> koff = KeyOffsets(lay);
     if (req_len != koff[lay.B]) {
-        fprintf(stderr, "PIR request size %zu, want %zu\n", req_len, koff[lay.B]);
-        exit(1);
+        // A malformed batch is refused with the status byte; the connection
+        // stays in sync (the frame was read whole).
+        fprintf(stderr, "PIR request size %zu, want %zu: refused\n", req_len, koff[lay.B]);
+        uint8_t refuse = 1;
+        user.Send(kPhPir, &refuse, 1);
+        return false;
     }
     const size_t row = (size_t)doc_len_ + 16;
     const int party = impl_->party;
@@ -371,6 +473,7 @@ void PirService::AnswerFrom(const uint8_t *req, size_t req_len, uint32_t k, Tran
     user.Send(kPhPir, &ok, 1);
     user.Send(kPhPir, blocks.data(), blocks.size());
     if (bytes_out) *bytes_out = (int64_t)((size_t)lay.B * row + 1);
+    return true;
 }
 
 }  // namespace p2rag

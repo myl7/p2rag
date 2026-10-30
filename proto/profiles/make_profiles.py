@@ -7,8 +7,10 @@ quantile of each level's set size at the largest k of the class.
 
 k is supported up to min(1024, N / 32) in three classes: (1, 16), (17, 100)
 and (101, 1024), clipped to that bound. Output: profiles.json next to this
-script, byte for byte (fixed seed sequence). --extra-N appends rows for
-further corpus sizes after the frozen ones.
+script, byte for byte (fixed seed sequence). --extra-n appends rows for
+further corpus sizes after the frozen ones; with --only-extra the frozen
+rows are copied from the existing profiles.json and only the extra sizes'
+jobs run (their seeds are the same either way).
 """
 import argparse
 import json
@@ -70,6 +72,8 @@ def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--extra-n", default="",
                   help="comma-separated extra corpus sizes (rows appended)")
+  ap.add_argument("--only-extra", action="store_true",
+                  help="keep the frozen rows of profiles.json, run only --extra-n")
   args = ap.parse_args()
   Ns = list(FROZEN_NS)
   if args.extra_n:
@@ -85,11 +89,17 @@ def main():
         seed += 1
         jobs.append((N, kc, tag, lv, seed))
   run = [(N, kc, tag, lv, sd) for (N, kc, tag, lv, sd) in jobs
-         if tag == "P-P-F" and kc[1] != N]
+         if tag == "P-P-F" and kc[1] != N
+         and not (args.only_extra and N in FROZEN_NS)]
+  kept = []
+  if args.only_extra:
+    with open(OUT) as f:
+      kept = [p for p in json.load(f) if p["N"] in FROZEN_NS]
   with mp.Pool(max(1, mp.cpu_count() - 2)) as pool:
     res = pool.map(job, run, chunksize=1)
-  prof = []
+  prof = list(kept)
   for N in Ns:
+    if args.only_extra and N in FROZEN_NS: continue
     for kc in classes(N):
       if kc[1] == N: continue
       rows = [r for r in res if r[1] == N and r[2] == kc and r[6] <= 0.05]

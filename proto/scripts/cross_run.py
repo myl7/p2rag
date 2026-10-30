@@ -15,6 +15,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -59,13 +60,109 @@ def wait_ready(proc, timeout=900):
     raise RuntimeError("server not ready: " + "".join(lines)[-500:])
 
 
+PROBE_FIELDS = ["ts", "point", "when", "host_a", "host_b", "rtt_med_ms",
+                "rtt_p5_ms", "rtt_p95_ms", "up_mbps", "down_mbps", "mib",
+                "pings"]
+
+
+def probe_link(a, b, port_hint=None):
+    """Probe of the a -> b link over the real transport: responder on b,
+    prober on a (1000 one-byte pings, 64 MiB each way, median of 3)."""
+    port = b.free_port()
+    log = f"/tmp/p2rag_f6_probe_{os.getpid()}.log"
+    pg = b.spawn(f"{b.bin}/p2rag_probe --listen {port}", log)
+    for _ in range(100):
+        if "READY" in b.run(f"cat {log}").stdout:
+            break
+        time.sleep(0.2)
+    r = a.run(f"{a.bin}/p2rag_probe --host {b.ip()} --port {port}",
+              timeout=600)
+    b.kill_group(pg)
+    line = [x for x in r.stdout.splitlines() if x.startswith("{")]
+    if not line:
+        raise RuntimeError(f"probe failed: {r.stdout[-300:]} {r.stderr[-300:]}")
+    return json.loads(line[-1])
+
+
+def f6_cross(args):
+    """F6 real-network points: S0 and the user on cs11369a, S1 on cs659b,
+    16 threads per server, shim off. Each host holds the same full setup
+    (fixed seed) and regenerates the same material from the same dealer
+    seed; each server is given only its own directories. The link is
+    probed before and after every point."""
+    from run_local import (Host, Deployment, F6Csv, F6_ONETIME_FIELDS, BenchLock,
+                           USER_BIND, run_f6_point, f6_record_startup,
+                           F6_RESULTS)
+    a, b = Host(A), Host(B)
+    out = F6Csv(args.csv)
+    onetime = F6Csv("onetime.csv", F6_ONETIME_FIELDS)
+    probes = F6Csv("probes.csv", PROBE_FIELDS)
+    out.prune_incomplete(args.measured,
+                         [x for x in args.drop.split(",") if x])
+    done = out.done_points(args.measured)
+    git = a.run(f"cat {ADIR}/GIT_HASH").stdout.strip().split(" ")[0]
+    for N in [int(x) for x in args.ns.split(",")]:
+        ks = [int(x) for x in args.ks.split(",") if int(x) <= N // 32]
+        pts = [(f"real_N{N}_k{k}_t16", k) for k in ks]
+        pts = [(p, k) for p, k in pts if p not in done]
+        if not pts:
+            continue
+        setup = {}
+        for h in (a, b):
+            d = f"{h.root}/setup/F6X_N{N}"
+            if h.run(f"test -f {d}/s1/K.bin && echo y").stdout.strip() != "y":
+                r = h.run(f"rm -rf {d}; mkdir -p {h.root}/setup; "
+                          f"OMP_NUM_THREADS=32 /usr/bin/time -f "
+                          f"'TIME %e %M' {h.bin}/p2rag_dealer setup --dir {d} "
+                          f"--N {N} --L 512 --seed {CROSS_SEED}")
+                m = re.search(r"TIME ([\d.]+) (\d+)", r.stderr)
+                if r.returncode != 0 or m is None:
+                    raise RuntimeError(f"setup on {h.name}: {r.stderr[-300:]}")
+                onetime.write({"ts": int(time.time()), "kind": "dealer_setup",
+                               "N": N, "host": h.name,
+                               "seconds": float(m.group(1)),
+                               "peak_rss_mb": int(m.group(2)) / 1024,
+                               "note": "cross setup (fixed seed)"})
+            setup[h.name] = d
+        bind0 = "numactl --physcpubind=0-15 --preferred=0"
+        bind1 = "numactl --physcpubind=0-15 --preferred=0"
+        dep = Deployment(f"x16_N{N}", N, 16, args.attempts, a, b,
+                         setup[A], setup[B], bind0, bind1, USER_BIND,
+                         net="real", rawdir=os.path.join(F6_RESULTS, "raw"))
+        try:
+            dep.start()
+            f6_record_startup(onetime, dep, note="real network")
+            # One lock for all of N's points (minutes each).
+            with BenchLock(a):
+                for p, k in pts:
+                    pb = probe_link(a, b)
+                    probes.write(dict(pb, ts=int(time.time()), point=p,
+                                      when="before", host_a=A, host_b=B))
+                    run_f6_point(out, [dep], p, k, git, None, probe=pb,
+                                 n_warm=args.warmup, n_meas=args.measured)
+                    pa = probe_link(a, b)
+                    probes.write(dict(pa, ts=int(time.time()), point=p,
+                                      when="after", host_a=A, host_b=B))
+        finally:
+            dep.stop()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", required=True)
     ap.add_argument("--ks", type=str, default="16,1024")
     ap.add_argument("--ns", type=str, default="65536,262144")
     ap.add_argument("--queries", type=int, default=7)
+    ap.add_argument("--f6", action="store_true",
+                    help="F6 real-network points (see f6_cross)")
+    ap.add_argument("--attempts", type=int, default=2)
+    ap.add_argument("--drop", default="")
+    ap.add_argument("--warmup", type=int, default=2)
+    ap.add_argument("--measured", type=int, default=20)
     args = ap.parse_args()
+    if args.f6:
+        f6_cross(args)
+        return
 
     git = ""
     ghash = ssh_run(A, f"cat {ADIR}/GIT_HASH")
@@ -113,13 +210,19 @@ def main():
             a_load = host_load_mem(A)
             b_load = host_load_mem(B)
             dealer_seed = os.urandom(16).hex()
+            # Both servers start at the larger durable qid mark.
+            q0 = 0
+            for host, d, b in ((A, f"{SETUP}/N{N}_crossA", 0),
+                               (B, f"{SETUP}/N{N}_crossB", 1)):
+                out = ssh_run(host, f"cat {d}/s{b}/qid_mark 2>/dev/null").stdout
+                q0 = max(q0, int(out.strip()) if out.strip().isdigit() else 0)
             # Same dealer seed on both hosts -> identical material.
             for host, d in ((A, f"{SETUP}/N{N}_crossA"),
                             (B, f"{SETUP}/N{N}_crossB")):
                 sh(f"ssh {host} '{ADIR if host == A else BDIR}"
                    f"/build/proto/p2rag_dealer material --dir {d} --N {N} "
                    f"--k {k} --queries {args.queries} --attempts 2 "
-                   f"--qid-start 0 --seed {dealer_seed}'")
+                   f"--qid-start {q0} --seed {dealer_seed}'")
 
             tag = f"cross_N{N}_k{k}"
             cmd0 = (f"numactl --physcpubind=0-17 --membind=0 "
@@ -127,7 +230,7 @@ def main():
                     f"--public {SETUP}/N{N}_crossA/public.bin "
                     f"--share-dir {SETUP}/N{N}_crossA/s0 "
                     f"--qdir {SETUP}/N{N}_crossA/s0 --N {N} "
-                    f"--queries {args.queries} --peer-port {port_peer} "
+                    f"--queries {args.queries} --qid-start {q0} --peer-port {port_peer} "
                     f"--user-port {port_u0} --threads 16 "
                     f"--out /tmp/{tag}_s0.jsonl")
             cmd1 = (f"numactl --physcpubind=0-15 --membind=0 "
@@ -135,7 +238,7 @@ def main():
                     f"--public {SETUP}/N{N}_crossB/public.bin "
                     f"--share-dir {SETUP}/N{N}_crossB/s1 "
                     f"--qdir {SETUP}/N{N}_crossB/s1 --N {N} "
-                    f"--queries {args.queries} --peer-host {a_ip} "
+                    f"--queries {args.queries} --qid-start {q0} --peer-host {a_ip} "
                     f"--peer-port {port_peer} --user-port {port_u1} "
                     f"--threads 16 --out /tmp/{tag}_s1.jsonl")
             cmdu = (f"{ADIR}/build/proto/p2rag_user --port0 {port_u0} "

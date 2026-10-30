@@ -14,9 +14,14 @@
 // selection branch, so its reject time is corpus-independent.
 
 #include <omp.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <openssl/evp.h>
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -787,6 +792,46 @@ void ServerState::Charge(uint64_t user_id, uint32_t k) {
     spent[user_id] += k;
 }
 
+bool ServerState::ReserveQid(uint32_t qid) {
+    if (mark_path.empty() || qid < mark) return true;
+    const uint32_t next = qid + kQidReserveBlock;
+    if (!StoreQidMark(mark_path, next)) return false;
+    mark = next;
+    return true;
+}
+
+bool LoadQidMark(const std::string &path, uint32_t *mark) {
+    *mark = 0;
+    FILE *f = fopen(path.c_str(), "r");
+    if (f == nullptr) return errno == ENOENT;
+    unsigned long v = 0;
+    const bool ok = fscanf(f, "%lu", &v) == 1 && v <= UINT32_MAX;
+    fclose(f);
+    if (ok) *mark = (uint32_t)v;
+    return ok;
+}
+
+bool StoreQidMark(const std::string &path, uint32_t mark) {
+    const std::string tmp = path + ".tmp";
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    char buf[32];
+    const int n = snprintf(buf, sizeof(buf), "%u\n", mark);
+    bool ok = write(fd, buf, (size_t)n) == n && fsync(fd) == 0;
+    ok = close(fd) == 0 && ok;
+    ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
+    if (ok) {
+        // The rename itself must reach the disk.
+        const size_t slash = path.rfind('/');
+        const std::string dir = slash == std::string::npos ? "." : path.substr(0, slash);
+        const int dfd = open(dir.c_str(), O_RDONLY);
+        ok = dfd >= 0 && fsync(dfd) == 0;
+        if (dfd >= 0) close(dfd);
+    }
+    if (!ok) fprintf(stderr, "cannot store the qid mark %s: %s\n", path.c_str(), strerror(errno));
+    return ok;
+}
+
 void SendReplyHeader(Transport &user, uint8_t status, uint32_t qid) {
     uint8_t hdr[kReplyHeaderBytes];
     hdr[0] = status;
@@ -794,26 +839,26 @@ void SendReplyHeader(Transport &user, uint8_t status, uint32_t qid) {
     user.Send(kPhUser, hdr, sizeof(hdr));
 }
 
-bool ExchangePublicCheck(Transport &peer, const PublicCheck &mine) {
-    // Frame: user_id u64 | qid u32 | k u32 | half status u8 | material u8
-    // | budget u8 | 5 bytes zero.
-    auto pack = [](const PublicCheck &c, uint8_t out[kPublicCheckBytes]) {
-        memset(out, 0, kPublicCheckBytes);
-        memcpy(out, &c.user_id, 8);
-        memcpy(out + 8, &c.qid, 4);
-        memcpy(out + 12, &c.k, 4);
-        out[16] = (uint8_t)c.half;
-        out[17] = c.material ? 1 : 0;
-        out[18] = c.budget ? 1 : 0;
-    };
+void PackPublicCheck(const PublicCheck &c, uint8_t out[kPublicCheckBytes]) {
+    // Frame: user_id u64 | qid u32 | k u32 | attempts u32 | half u8 |
+    // material u8 | budget u8 | 1 byte zero.
+    memset(out, 0, kPublicCheckBytes);
+    memcpy(out, &c.user_id, 8);
+    memcpy(out + 8, &c.qid, 4);
+    memcpy(out + 12, &c.k, 4);
+    memcpy(out + 16, &c.attempts, 4);
+    out[20] = (uint8_t)c.half;
+    out[21] = c.material ? 1 : 0;
+    out[22] = c.budget ? 1 : 0;
+}
+
+bool PublicChecksPass(const uint8_t a[kPublicCheckBytes], const uint8_t b[kPublicCheckBytes]) {
     auto passes = [](const uint8_t f[kPublicCheckBytes]) {
-        return f[16] == kHalfOk && f[17] == 1 && f[18] == 1;
+        return f[20] == kHalfOk && f[21] == 1 && f[22] == 1;
     };
-    uint8_t mf[kPublicCheckBytes], pf[kPublicCheckBytes];
-    pack(mine, mf);
-    peer.Exchange(kPhCheck, mf, kPublicCheckBytes, pf, kPublicCheckBytes);
-    // Agreement on (user_id, qid, k) is equality of the first 16 bytes.
-    return memcmp(mf, pf, 16) == 0 && passes(mf) && passes(pf);
+    // Agreement on (user_id, qid, k, attempts) is equality of the first 20
+    // bytes.
+    return memcmp(a, b, 20) == 0 && passes(a) && passes(b);
 }
 
 namespace {
@@ -822,118 +867,440 @@ std::string MaterialPath(const std::string &qdir, uint32_t qid, uint32_t att) {
     return qdir + "/q" + std::to_string(qid) + "a" + std::to_string(att) + ".bin";
 }
 
-// Whether the material file exists and serves qp (its N and class).
-bool MaterialServes(const std::string &path, const QueryParams &qp) {
+std::string UsedMaterialPath(const std::string &qdir, uint32_t qid, uint32_t att) {
+    return qdir + "/q" + std::to_string(qid) + "a" + std::to_string(att) + ".used";
+}
+
+// Whether the material file exists, names this qid, attempt and party, and
+// serves qp (its N and class).
+bool MaterialServes(
+    const std::string &path, uint32_t qid, uint32_t att, int party, const QueryParams &qp) {
     MaterialFile mat;
-    if (!mat.LoadFile(path)) return false;
+    if (!mat.LoadFileFor(path, qid, att, party)) return false;
     return mat.params().N == qp.N && qp.k >= mat.class_kmin() && qp.k <= mat.class_kmax() &&
         memcmp(mat.params().lvl_m, qp.lvl_m, sizeof(qp.lvl_m)) == 0 &&
         memcmp(mat.params().caps, qp.caps, sizeof(qp.caps)) == 0;
 }
 
+// PIR request cap: the largest class is 1632 buckets of <= 20-bit domains
+// (keys <= 672 B each), about 1 MB; the true length comes from the frame
+// header.
+constexpr size_t kPirCap = 2u << 20;
+
 }  // namespace
 
-ServeResult ServeUserQuery(int party, const CorpusShares &corpus, const uint64_t *K,
-    const std::string &qdir, uint32_t attempts, Transport &user, Transport &peer,
-    ServerState &state, QueryStats *st_out, uint32_t *qid_out) {
-    // One request per query; p is kept for every attempt of this query.
-    uint8_t req[kUserRequestBytes];
-    user.Recv(kPhUser, req, sizeof(req));
-    return ServeQueryFromReq(
-        party, corpus, K, qdir, attempts, req, user, peer, state, st_out, qid_out);
+// One request half held by a server: its status, the user id and k it
+// names, and the request bytes.
+struct ServerSession::Half {
+    HalfStatus status = kHalfUnparsable;
+    uint64_t seq = 0;     // arrival order across all connections
+    int64_t read_ns = 0;  // when the half was read
+    uint32_t k = 0;
+    std::vector<uint8_t> req;
+};
+
+// One user connection: the user id bound to it by its first request, its
+// pending request halves, and the PIR story and stats row of the most
+// recent query served on it.
+struct ServerSession::Conn {
+    Transport *t = nullptr;
+    bool own = false;
+    bool open = true;
+    bool bound = false;
+    uint64_t user_id = 0;
+    bool input_dead = false;  // after an unparsable frame nothing more is read
+    std::deque<Half> pending;
+    bool pir_open = false;  // an accepted query whose batch is still open
+    uint32_t pir_qid = 0, pir_k = 0;
+    QueryStats st;
+    bool row_dirty = false;  // st holds a query whose row is not written yet
+    uint32_t row_idx = 0;
+};
+
+ServerSession::ServerSession(int party, const CorpusShares &corpus, const uint64_t *K,
+    const std::string &qdir, uint32_t attempts, PirService *pir, Transport &peer,
+    ServerState &state, FILE *statsf)
+    : party_(party),
+      corpus_(corpus),
+      K_(K),
+      qdir_(qdir),
+      attempts_(attempts),
+      pir_(pir),
+      peer_(peer),
+      state_(state),
+      statsf_(statsf),
+      pir_buf_(kPirCap) {}
+
+void ServerSession::JoinReaper() {
+    if (reaper_.joinable()) reaper_.join();
 }
 
-ServeResult ServeQueryFromReq(int party, const CorpusShares &corpus, const uint64_t *K,
-    const std::string &qdir, uint32_t attempts, const uint8_t req[kUserRequestBytes],
-    Transport &user, Transport &peer, ServerState &state, QueryStats *st_out, uint32_t *qid_out) {
-    const uint32_t N = corpus.N();
-    uint64_t user_id = 0;
-    uint32_t k = 0;
-    memcpy(&user_id, req, 8);
-    memcpy(&k, req + 8, 4);
-    std::vector<uint64_t> p_share(kEmbdim);
-    memcpy(p_share.data(), req + 12, (size_t)kEmbdim * 8);
-    QueryStats st;
-    // This request's qid is the servers' next sequence number; it is
-    // consumed below as soon as the public-check exchange completes.
-    const uint32_t qid = state.next_qid;
-    if (qid_out != nullptr) *qid_out = qid;
+ServerSession::~ServerSession() {
+    JoinReaper();
+    for (auto &c : conns_)
+        if (c->own) delete c->t;
+}
 
-    // Public checks, before any profile-dependent step: k must be in the
-    // table for this N, every attempt's material for this qid must exist
-    // and serve k's class, and the user's budget must cover k. Both
-    // servers exchange their verdicts in one fixed-length frame and decide
-    // identically, so a check that fails on one side rejects on both and
-    // the connection stays in sync.
-    PublicCheck chk;
-    chk.user_id = user_id;
-    chk.qid = qid;
-    chk.k = k;
-    chk.half = FindProfile(N, k) != nullptr ? kHalfOk : kHalfIllFormed;
-    QueryParams qp;
-    if (chk.half == kHalfOk) {
-        qp = QueryParams::FromProfile(N, k);
-        if (g_test_params_hook != nullptr) g_test_params_hook(qid, &qp);
-        chk.material = attempts > 0;
-        for (uint32_t att = 0; att < attempts && chk.material; att++)
-            chk.material = MaterialServes(MaterialPath(qdir, qid, att), qp);
+void ServerSession::AddUser(Transport *t, bool own) {
+    t->SetThrowOnError(true);
+    SetIoTimeout(t->fd(), 30);
+    std::unique_ptr<Conn> c(new Conn);
+    c->t = t;
+    c->own = own;
+    conns_.push_back(std::move(c));
+}
+
+void ServerSession::SetListener(int listen_fd, int64_t delay_ns, double bw_bps) {
+    listen_fd_ = listen_fd;
+    delay_ns_ = delay_ns;
+    bw_bps_ = bw_bps;
+}
+
+size_t ServerSession::open_connections() const {
+    size_t n = 0;
+    for (const auto &c : conns_) n += c->open ? 1 : 0;
+    return n;
+}
+
+void ServerSession::FlushRow(Conn &c) {
+    if (!c.row_dirty) return;
+    c.row_dirty = false;
+    if (statsf_ == nullptr || c.st.k == 0) return;
+    c.st.peak_rss_kb = PeakRssKb();
+    fprintf(statsf_, "%s\n",
+        StatsToJson(c.st, party_, c.row_idx, QueryParams::FromProfile(corpus_.N(), c.st.k))
+            .c_str());
+    fflush(statsf_);
+}
+
+void ServerSession::CloseConn(Conn &c, bool unparsable, bool paired) {
+    if (!c.open) {
+        if (paired) c.pending.clear();
+        return;
     }
-    chk.budget = state.BudgetAllows(user_id, k);
-    const bool accepted = ExchangePublicCheck(peer, chk);
-    // The exchange completed: the qid is used whatever the outcome (a
+    FlushRow(c);
+    c.pir_open = false;
+    c.open = false;
+    const bool had_halves = !c.pending.empty();
+    c.pending.clear();
+    if (c.bound && had_halves && !paired) {
+        Half g;
+        g.status = kHalfUnparsable;
+        g.seq = next_seq_++;
+        g.read_ns = NowNs();
+        c.pending.push_back(std::move(g));
+    }
+    if (unparsable) closed_unparsable_++;
+    else closed_left_++;
+    // The user sees the connection end also when the transport is not
+    // owned by the session.
+    shutdown(c.t->fd(), SHUT_RDWR);
+    if (c.own) {
+        delete c.t;
+        c.own = false;
+    }
+    c.t = nullptr;
+}
+
+// Sends a reply header; a user that is gone closes its connection.
+bool ServerSession::Reply(Conn &c, uint8_t status, uint32_t qid) {
+    if (!c.open) return false;
+    try {
+        SendReplyHeader(*c.t, status, qid);
+        return true;
+    } catch (const TransportError &e) {
+        fprintf(stderr, "[srv%d] user connection lost: %s\n", party_, e.what());
+        CloseConn(c, false);
+        return false;
+    }
+}
+
+void ServerSession::ReadOne(Conn &c) {
+    uint8_t req[kUserRequestBytes];
+    size_t pir_len = 0;
+    int got;
+    try {
+        got = c.t->RecvEither(
+            kPhUser, req, sizeof(req), kPhPir, pir_buf_.data(), pir_buf_.size(), &pir_len);
+    } catch (const TransportError &e) {
+        fprintf(stderr, "[srv%d] user connection lost: %s\n", party_, e.what());
+        CloseConn(c, false);
+        return;
+    }
+    if (got == Transport::kRecvClosed) {
+        CloseConn(c, false);
+        return;
+    }
+    if (got == kPhPir) {
+        HandlePir(c, pir_len);
+        return;
+    }
+    Half h;
+    h.seq = next_seq_++;
+    h.read_ns = NowNs();
+    if (got == kPhUser) {
+        uint64_t uid = 0;
+        memcpy(&uid, req, 8);
+        memcpy(&h.k, req + 8, 4);
+        if (!c.bound) {
+            // The first request binds the connection to its user id; a user
+            // id another open connection holds is refused (no frame: no
+            // request of this connection was ever paired).
+            for (const auto &o : conns_)
+                if (o->open && o->bound && o->user_id == uid) {
+                    fprintf(stderr, "[srv%d] user id %llu already connected: closed\n", party_,
+                        (unsigned long long)uid);
+                    if (Reply(c, kReplyReject, state_.next_qid)) CloseConn(c, true);
+                    return;
+                }
+            c.bound = true;
+            c.user_id = uid;
+        }
+        // A request naming another user id than the connection's is
+        // ill-formed.
+        h.status = uid == c.user_id ? kHalfOk : kHalfIllFormed;
+        h.req.assign(req, req + sizeof(req));
+    } else {
+        // Unparsable: neither a request nor a PIR batch. The connection
+        // cannot be read further. Unbound, there is no user to pair it
+        // with: reject (with the next qid, not consumed) and close. Bound,
+        // the half goes into the queue like a request and is paired.
+        c.input_dead = true;
+        if (!c.bound) {
+            if (Reply(c, kReplyReject, state_.next_qid)) CloseConn(c, true);
+            return;
+        }
+        h.status = kHalfUnparsable;
+    }
+    c.pending.push_back(std::move(h));
+}
+
+void ServerSession::HandlePir(Conn &c, size_t pir_len) {
+    uint32_t req_qid = 0;
+    if (pir_len >= 4) memcpy(&req_qid, pir_buf_.data(), 4);
+    try {
+        // Answerable: the accepted query whose batch is still open, named
+        // by the request. Anything else is refused.
+        if (c.pir_open && pir_ != nullptr && req_qid == c.pir_qid) {
+            int64_t ans_ns = 0, bytes_out = 0;
+            const bool ok =
+                pir_->AnswerFrom(pir_buf_.data(), pir_len, c.pir_k, *c.t, &ans_ns, &bytes_out);
+            if (ok) {
+                c.st.pir_answer_ns = ans_ns;
+                c.st.pir_req_bytes = (int64_t)pir_len;
+                c.st.pir_ans_bytes = bytes_out;
+                fprintf(stderr, "[srv%d] PIR batch of q%u answered in %.1f ms\n", party_, c.pir_qid,
+                    (double)ans_ns / 1e6);
+            }
+            c.pir_open = false;  // one batch per query, answered or refused
+            FlushRow(c);
+        } else {
+            uint8_t refuse = 1;
+            c.t->Send(kPhPir, &refuse, 1);
+            fprintf(stderr, "[srv%d] refused PIR batch\n", party_);
+        }
+    } catch (const TransportError &e) {
+        fprintf(stderr, "[srv%d] user connection lost: %s\n", party_, e.what());
+        CloseConn(c, false);
+    }
+}
+
+// Closed connections still count while they hold their unparsable half.
+ServerSession::Conn *ServerSession::BoundWithPending(uint64_t user_id) {
+    Conn *best = nullptr;
+    for (auto &c : conns_)
+        if (c->bound && c->user_id == user_id && !c->pending.empty() &&
+            (best == nullptr || c->pending.front().seq < best->pending.front().seq))
+            best = c.get();
+    return best;
+}
+
+ServerSession::Conn *ServerSession::EarliestPending() {
+    Conn *best = nullptr;
+    for (auto &c : conns_)
+        if (!c->pending.empty() &&
+            (best == nullptr || c->pending.front().seq < best->pending.front().seq))
+            best = c.get();
+    return best;
+}
+
+bool ServerSession::PollUsers(bool with_peer, int timeout_ms) {
+    std::vector<pollfd> fds;
+    std::vector<Conn *> who;
+    if (listen_fd_ >= 0) {
+        fds.push_back({listen_fd_, POLLIN, 0});
+        who.push_back(nullptr);
+    }
+    for (auto &c : conns_)
+        if (c->open && !c->input_dead) {
+            fds.push_back({c->t->fd(), POLLIN, 0});
+            who.push_back(c.get());
+        }
+    const size_t peer_slot = fds.size();
+    if (with_peer) fds.push_back({peer_.fd(), POLLIN, 0});
+    if (fds.empty()) {
+        if (timeout_ms > 0) usleep((useconds_t)std::min(timeout_ms, 10) * 1000);
+        return false;
+    }
+    int rc;
+    do {
+        rc = poll(fds.data(), fds.size(), timeout_ms);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        fprintf(stderr, "poll failed: %s\n", strerror(errno));
+        exit(1);
+    }
+    for (size_t i = 0; i < who.size(); i++) {
+        if (fds[i].revents == 0) continue;
+        if (who[i] == nullptr) {
+            const int fd = AcceptOnce(listen_fd_);
+            if (fd >= 0) AddUser(new Transport(fd, delay_ns_, bw_bps_), true);
+        } else if (who[i]->open) {
+            ReadOne(*who[i]);
+        }
+    }
+    return with_peer && (fds[peer_slot].revents != 0);
+}
+
+ServeResult ServerSession::ServeHalf(Conn &c, const uint8_t *peer_frame) {
+    Half h = std::move(c.pending.front());
+    c.pending.pop_front();
+    const uint32_t N = corpus_.N();
+    const uint32_t qid = state_.next_qid;
+    // Public checks, before any profile-dependent step: the half parsed and
+    // names the connection's user id, k is in the table for N, every
+    // attempt's material for this qid exists and serves k's class, and the
+    // user's budget covers k. Both servers send their verdicts in one
+    // fixed-length frame and decide identically, so a check that fails on
+    // one side rejects on both and the qid sequence stays in sync.
+    PublicCheck chk;
+    chk.user_id = c.user_id;
+    chk.qid = qid;
+    chk.k = h.status == kHalfUnparsable ? 0 : h.k;
+    chk.attempts = attempts_;
+    chk.half = h.status;
+    QueryParams qp;
+    if (chk.half == kHalfOk && FindProfile(N, h.k) == nullptr) chk.half = kHalfIllFormed;
+    if (chk.half == kHalfOk) {
+        qp = QueryParams::FromProfile(N, h.k);
+        if (g_test_params_hook != nullptr) g_test_params_hook(qid, &qp);
+        chk.material = attempts_ > 0;
+        for (uint32_t att = 0; att < attempts_ && chk.material; att++)
+            chk.material = MaterialServes(MaterialPath(qdir_, qid, att), qid, att, party_, qp);
+        chk.budget = state_.BudgetAllows(c.user_id, h.k);
+    }
+    uint8_t mf[kPublicCheckBytes], pf[kPublicCheckBytes];
+    PackPublicCheck(chk, mf);
+    // The qid mark is durable before the frame leaves, so a restarted
+    // server never serves this qid again.
+    if (!state_.ReserveQid(qid)) return ServeResult::kFatal;
+    // S0 sends first; S1 answers with the frame of the half it took for
+    // the user S0 named.
+    if (party_ == 0) {
+        peer_.Send(kPhCheck, mf, kPublicCheckBytes);
+        peer_.Recv(kPhCheck, pf, kPublicCheckBytes);
+    } else {
+        memcpy(pf, peer_frame, kPublicCheckBytes);
+        peer_.Send(kPhCheck, mf, kPublicCheckBytes);
+    }
+    const bool accepted = PublicChecksPass(mf, pf);
+    const int64_t checked_ns = NowNs();
+    // An unparsable half on either side closes this user's connection on
+    // both servers (after the reject), so they never drift apart.
+    const bool close_user = mf[20] == kHalfUnparsable || pf[20] == kHalfUnparsable;
+    // The frames are exchanged: the qid is used whatever the outcome (a
     // rejected request may already have opened p - a in a later step).
-    state.next_qid++;
-    state.handled++;
+    state_.next_qid++;
+    state_.handled++;
+    // Retire this qid's material before any opening: a used file is never
+    // served again (the public check looks for .bin only).
+    if (!RetireMaterial(qid)) return ServeResult::kFatal;
+    auto unlink_used = [&]() { UnlinkUsedAsync(qid); };
+
+    FlushRow(c);  // the previous query's row on this connection, if still open
+    c.pir_open = false;
+    c.st = QueryStats();
+    c.st.qid = qid;
+    c.row_idx = state_.handled - 1;
+    c.row_dirty = true;
+    QueryStats &st = c.st;
+    st.wait_check_ns = checked_ns - h.read_ns;
     if (!accepted) {
-        st.k = chk.half == kHalfOk ? k : 0;
+        unlink_used();
+        st.k = chk.half == kHalfOk ? h.k : 0;
         st.rejected = 1;
         st.check_rejected = 1;
-        if (st_out) *st_out = st;
-        SendReplyHeader(user, kReplyReject, qid);
         fprintf(stderr,
-            "[srv%d] q%u rejected at the public checks (half=%d material=%d budget=%d)\n", party,
-            qid, (int)chk.half, (int)chk.material, (int)chk.budget);
+            "[srv%d] q%u rejected at the public checks (half=%d/%d material=%d budget=%d)\n",
+            party_, qid, (int)mf[20], (int)pf[20], (int)chk.material, (int)chk.budget);
+        if (Reply(c, kReplyReject, qid)) FlushRow(c);
+        if (close_user) {
+            PurgeUser(c.user_id, qid, &c);
+            CloseConn(c, true, true);
+        }
         return ServeResult::kServed;
     }
-    st.k = k;
+    st.k = h.k;
+    std::vector<uint64_t> p_share(kEmbdim);
+    memcpy(p_share.data(), h.req.data() + 12, (size_t)kEmbdim * 8);
     std::vector<uint32_t> positions;
     std::vector<uint64_t> payload;
+    // The peer transport's counters run over the whole session; this
+    // query's bytes, rounds and shim waits are the differences.
+    PhaseCounters base[kNumPhases];
+    for (int ph = 0; ph < kNumPhases; ph++) base[ph] = peer_.Get(ph);
     QueryStatus rc = QueryStatus::kError;
     uint32_t att = 0;
-    for (; att < attempts; att++) {
+    for (; att < attempts_; att++) {
         MaterialFile mat;
-        const std::string mpath = MaterialPath(qdir, qid, att);
-        if (!mat.LoadFile(mpath)) {
+        const std::string mpath = UsedMaterialPath(qdir_, qid, att);
+        if (!mat.LoadFileFor(mpath, qid, att, party_)) {
             fprintf(stderr, "cannot load %s\n", mpath.c_str());
             return ServeResult::kFatal;
         }
         st.provisioned_bytes += mat.provisioned_bytes();
-        rc = RunQueryAttempt(party, qp, corpus.E_ptr(), corpus.B_ptr(), K, p_share.data(), mat,
-            peer, &st, &positions, &payload);
+        rc = RunQueryAttempt(party_, qp, corpus_.E_ptr(), corpus_.B_ptr(), K_, p_share.data(), mat,
+            peer_, &st, &positions, &payload);
         st.used_bytes += mat.used_bytes();
         // Charged once, when the first attempt's validation passes (the
         // attempt completed or restarted after the gate), also if every
         // attempt later restarts. A rejected query is not charged.
         if (att == 0 && (rc == QueryStatus::kComplete || rc == QueryStatus::kRestart))
-            state.Charge(user_id, k);
+            state_.Charge(c.user_id, h.k);
         if (rc != QueryStatus::kRestart) break;
     }
-    if (st_out) *st_out = st;
+    for (int ph = 0; ph < kNumPhases; ph++) {
+        const PhaseCounters now = peer_.Get(ph);
+        st.ph[ph].bytes_sent = now.bytes_sent - base[ph].bytes_sent;
+        st.ph[ph].bytes_recv = now.bytes_recv - base[ph].bytes_recv;
+        st.ph[ph].rounds = now.rounds - base[ph].rounds;
+        st.ph[ph].wait_ns = now.wait_ns - base[ph].wait_ns;
+        st.ph[ph].msgs_recv = now.msgs_recv - base[ph].msgs_recv;
+    }
+    // The per-phase wait fields were read from the session counters too
+    // (a phase that did not run keeps 0).
+    auto rebase = [](int64_t &x, int64_t b) { x = x >= b ? x - b : 0; };
+    rebase(st.dot_wait_ns, base[kPhDot].wait_ns);
+    rebase(st.shuffle_wait_ns, base[kPhShuffle].wait_ns);
+    for (int l = 0; l < 3; l++) rebase(st.level_wait_ns[l], base[kPhLevel1 + l].wait_ns);
+    rebase(st.final_wait_ns, base[kPhFinal].wait_ns);
+    if (rc != QueryStatus::kComplete) unlink_used();
+
     if (rc == QueryStatus::kRestart) {
         // Restart-exhausted: a failure status, no payload and no PIR batch;
         // the connection stays open for the next query.
         st.failed = 1;
         st.restarts = (int)att;
-        if (st_out) *st_out = st;
-        SendReplyHeader(user, kReplyFail, qid);
-        fprintf(stderr, "[srv%d] q%u restart-exhausted after %u attempts\n", party, qid, att);
+        fprintf(stderr, "[srv%d] q%u restart-exhausted after %u attempts\n", party_, qid, att);
+        if (Reply(c, kReplyFail, qid)) FlushRow(c);
         return ServeResult::kServed;
     }
     if (rc == QueryStatus::kReject) {
         // The attempt stopped at the fixed point; the connection is in
         // sync and the next query can be served.
-        SendReplyHeader(user, kReplyReject, qid);
-        fprintf(stderr, "[srv%d] q%u rejected at the gate\n", party, qid);
+        st.rejected = 1;
+        fprintf(stderr, "[srv%d] q%u rejected at the gate\n", party_, qid);
+        if (Reply(c, kReplyReject, qid)) FlushRow(c);
         return ServeResult::kServed;
     }
     if (rc != QueryStatus::kComplete) {
@@ -941,112 +1308,138 @@ ServeResult ServeQueryFromReq(int party, const CorpusShares &corpus, const uint6
         return ServeResult::kFatal;
     }
     st.restarts = (int)att;
-    fprintf(stderr, "[srv%d] q%u done: e2e=%.1fms\n", party, qid, (double)st.e2e_ns / 1e6);
+    fprintf(stderr, "[srv%d] q%u done: e2e=%.1fms\n", party_, qid, (double)st.e2e_ns / 1e6);
     // Output round (outside the server-side timing): status byte, then the
     // k payload rows in ascending shuffled-position order (positions are
     // not sent).
-    SendReplyHeader(user, kReplyOk, qid);
-    user.Send(kPhUser, payload.data(), (size_t)k * 4 * 8);
-    if (st_out) *st_out = st;
+    const bool replied = Reply(c, kReplyOk, qid);
+    if (replied) {
+        try {
+            c.t->Send(kPhUser, payload.data(), (size_t)h.k * 4 * 8);
+        } catch (const TransportError &e) {
+            fprintf(stderr, "[srv%d] user connection lost: %s\n", party_, e.what());
+            CloseConn(c, false);
+        }
+    }
+    st.serve_ns = NowNs() - h.read_ns;
+    unlink_used();
+    if (!replied || !c.open) return ServeResult::kServed;
+    // An accepted query opens its PIR story; without a PIR service it is
+    // complete now.
+    c.pir_open = pir_ != nullptr;
+    c.pir_qid = qid;
+    c.pir_k = h.k;
+    if (!c.pir_open) FlushRow(c);
+    return ServeResult::kServed;
+}
+
+bool ServerSession::RetireMaterial(uint32_t qid) {
+    bool ok = true;
+    for (uint32_t att = 0; att < attempts_; att++) {
+        const std::string bin = MaterialPath(qdir_, qid, att);
+        if (rename(bin.c_str(), UsedMaterialPath(qdir_, qid, att).c_str()) == 0 || errno == ENOENT)
+            continue;
+        // Not renamed: delete it instead; a file that stays is fatal.
+        fprintf(stderr, "[srv%d] cannot retire %s: %s\n", party_, bin.c_str(), strerror(errno));
+        if (unlink(bin.c_str()) != 0 && errno != ENOENT) ok = false;
+    }
+    return ok;
+}
+
+// Deleting the used files frees their pages, which takes tens of ms for
+// large material; a helper thread does it off the serving path.
+void ServerSession::UnlinkUsedAsync(uint32_t qid) {
+    std::vector<std::string> paths;
+    for (uint32_t att = 0; att < attempts_; att++)
+        paths.push_back(UsedMaterialPath(qdir_, qid, att));
+    JoinReaper();
+    reaper_ = std::thread([paths]() {
+        for (const std::string &p : paths) unlink(p.c_str());
+    });
+}
+
+void ServerSession::PurgeUser(uint64_t user_id, uint32_t qid, Conn *skip) {
+    for (auto &c : conns_) {
+        if (c.get() == skip || !c->bound || c->user_id != user_id) continue;
+        if (c->open) Reply(*c, kReplyReject, qid);
+        CloseConn(*c, true, true);
+    }
+}
+
+ServeResult ServerSession::ServeNoHalf(const uint8_t peer_frame[kPublicCheckBytes]) {
+    uint64_t uid = 0;
+    memcpy(&uid, peer_frame, 8);
+    const uint32_t qid = state_.next_qid;
+    PublicCheck chk;  // half = kHalfUnparsable, every bit 0
+    chk.user_id = uid;
+    chk.qid = qid;
+    chk.attempts = attempts_;
+    uint8_t mf[kPublicCheckBytes];
+    PackPublicCheck(chk, mf);
+    if (!state_.ReserveQid(qid)) return ServeResult::kFatal;
+    peer_.Send(kPhCheck, mf, kPublicCheckBytes);
+    // The exchange completed: the qid is consumed as for any request.
+    state_.next_qid++;
+    state_.handled++;
+    if (!RetireMaterial(qid)) return ServeResult::kFatal;
+    UnlinkUsedAsync(qid);
+    fprintf(stderr, "[srv1] q%u: no half of user %llu within %d ms, rejected\n", qid,
+        (unsigned long long)uid, pair_timeout_ms_);
+    PurgeUser(uid, qid, nullptr);
+    return ServeResult::kServed;
+}
+
+ServeResult ServerSession::Serve(uint32_t nq) {
+    for (;;) {
+        bool stories_open = false;
+        for (const auto &c : conns_) stories_open |= c->open && c->pir_open;
+        if (state_.handled >= nq && !stories_open) break;
+        if (listen_fd_ < 0 && open_connections() == 0) break;
+        const bool want_req = state_.handled < nq;
+        if (party_ == 0) {
+            // S0 serves the earliest pending half it holds.
+            Conn *c = want_req ? EarliestPending() : nullptr;
+            if (c != nullptr) {
+                const ServeResult rc = ServeHalf(*c, nullptr);
+                if (rc != ServeResult::kServed) return rc;
+                continue;
+            }
+            PollUsers(false, -1);
+            continue;
+        }
+        // S1: S0's frame names the user; take that user's next half,
+        // reading the user connections (and serving PIR batches) until it
+        // is there.
+        if (!PollUsers(want_req, -1)) continue;
+        uint8_t pf[kPublicCheckBytes];
+        peer_.Recv(kPhCheck, pf, kPublicCheckBytes);
+        uint64_t uid = 0;
+        memcpy(&uid, pf, 8);
+        Conn *c = BoundWithPending(uid);
+        const int64_t deadline = NowNs() + (int64_t)pair_timeout_ms_ * 1000000;
+        while (c == nullptr) {
+            const int64_t left_ms = (deadline - NowNs()) / 1000000;
+            if (left_ms <= 0) break;
+            PollUsers(false, (int)left_ms);
+            c = BoundWithPending(uid);
+        }
+        const ServeResult rc = c != nullptr ? ServeHalf(*c, pf) : ServeNoHalf(pf);
+        if (rc != ServeResult::kServed) return rc;
+    }
+    for (auto &c : conns_) FlushRow(*c);
+    JoinReaper();
     return ServeResult::kServed;
 }
 
 ServeResult ServeConnection(int party, const CorpusShares &corpus, const uint64_t *K,
     const std::string &qdir, uint32_t nq, uint32_t attempts, PirService *pir, Transport &user,
     Transport &peer, ServerState &state, FILE *statsf) {
-    // PIR request cap: the largest class is 1632 buckets of <= 20-bit
-    // domains (keys <= 672 B each), about 1 MB; the true length comes from
-    // the frame header.
-    constexpr size_t kPirCap = 2u << 20;
-    std::vector<uint8_t> pir_buf(kPirCap);
-    uint8_t req[kUserRequestBytes];
-    // One message pump: every incoming frame is a query request or a PIR
-    // request. A PIR request is answerable only while the most recent
-    // accepted query has no batch answered yet; everything else is refused
-    // with a status byte.
-    bool have_req = false;
-    uint32_t pending_qid = 0, pending_k = 0, pending_idx = 0;
-    QueryStats st;  // stats of the pending query
-    // st_row_open: an accepted query whose PIR story is still open.
-    // st_row_dirty: st holds a query whose row has not been written yet.
-    bool st_row_open = false, st_row_dirty = false;
-    auto FlushRow = [&]() {
-        if (!st_row_dirty) return;
-        st_row_dirty = false;
-        if (statsf == nullptr || st.k == 0) return;
-        fprintf(statsf, "%s\n",
-            StatsToJson(st, party, pending_idx, QueryParams::FromProfile(corpus.N(), st.k))
-                .c_str());
-        fflush(statsf);
-    };
-    auto RefusePir = [&]() {
-        uint8_t refuse = 1;
-        user.Send(kPhPir, &refuse, 1);
-        fprintf(stderr, "[srv%d] refused PIR batch\n", party);
-    };
-    while (state.handled < nq || st_row_open || st_row_dirty) {
-        if (have_req) {
-            FlushRow();  // the previous query's row, if still open
-            st = QueryStats();
-            pending_idx = state.handled;
-            uint32_t qid = 0;
-            const ServeResult rc = ServeQueryFromReq(
-                party, corpus, K, qdir, attempts, req, user, peer, state, &st, &qid);
-            have_req = false;
-            if (rc != ServeResult::kServed) return rc;
-            // An accepted query opens its PIR story; a rejected or failed
-            // one (or any query without a PIR service) is complete
-            // immediately.
-            st_row_open = st.rejected == 0 && st.failed == 0 && pir != nullptr;
-            st_row_dirty = true;
-            pending_qid = qid;
-            pending_k = st.k;
-            if (!st_row_open) FlushRow();
-            continue;
-        }
-        // Wait for one message: the next query request, or a PIR batch.
-        size_t pir_len = 0;
-        const int got =
-            user.RecvEither(kPhUser, req, sizeof(req), kPhPir, pir_buf.data(), kPirCap, &pir_len);
-        if (got < 0) {
-            // Unparseable frame: it consumes the next qid like any request.
-            // The peer gets this qid's public-check frame with all bits 0
-            // (so it rejects its request too), the user a reject, and this
-            // user connection is closed by the caller.
-            FlushRow();
-            if (state.handled < nq) {
-                PublicCheck bad;  // half = kHalfUnparsable, bits 0
-                bad.qid = state.next_qid;
-                ExchangePublicCheck(peer, bad);
-                state.next_qid++;
-                state.handled++;
-                SendReplyHeader(user, kReplyReject, bad.qid);
-            }
-            return ServeResult::kUserClosed;
-        }
-        if (got == kPhUser) {
-            if (state.handled >= nq) return ServeResult::kServed;  // past --queries
-            have_req = true;
-            continue;
-        }
-        uint32_t req_qid = 0;
-        if (pir_len >= 4) memcpy(&req_qid, pir_buf.data(), 4);
-        // Answerable: an accepted query whose batch is still open, named
-        // by the request. Anything else is refused.
-        if (st_row_open && pir != nullptr && req_qid == pending_qid) {
-            int64_t ans_ns = 0, bytes_out = 0;
-            pir->AnswerFrom(pir_buf.data(), pir_len, pending_k, user, &ans_ns, &bytes_out);
-            st.pir_answer_ns = ans_ns;
-            st.pir_req_bytes = (int64_t)pir_len;
-            st.pir_ans_bytes = bytes_out;
-            fprintf(stderr, "[srv%d] PIR batch of q%u answered in %.1f ms\n", party, pending_qid,
-                (double)ans_ns / 1e6);
-            st_row_open = false;
-            FlushRow();
-        } else {
-            RefusePir();
-        }
-    }
+    ServerSession s(party, corpus, K, qdir, attempts, pir, peer, state, statsf);
+    s.AddUser(&user, false);
+    const ServeResult rc = s.Serve(nq);
+    if (rc != ServeResult::kServed) return rc;
+    if (s.closed_unparsable() > 0) return ServeResult::kUserClosed;
+    if (s.closed_left() > 0) return ServeResult::kUserLeft;
     return ServeResult::kServed;
 }
 
@@ -1055,6 +1448,10 @@ std::string StatsToJson(
     JsonLine j;
     j.Add("party", (int64_t)party);
     j.Add("query", (int64_t)query_idx);
+    j.Add("qid", (int64_t)st.qid);
+    j.Add("peak_rss_kb", st.peak_rss_kb);
+    j.Add("wait_check_ns", st.wait_check_ns);
+    j.Add("serve_ns", st.serve_ns);
     j.Add("N", (int64_t)qp.N);
     j.Add("k", (int64_t)qp.k);
     j.Add("in_bits", (int64_t)qp.InBits());

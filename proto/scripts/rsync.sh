@@ -9,7 +9,7 @@ DIRTY=$(git status --porcelain -- proto include src CMakeLists.txt | wc -l | tr 
 rsync -a \
   --exclude='.git/' --exclude='build/' --exclude='paper/' --exclude='datasets/' \
   --exclude='/third_party/' --exclude='.zcode/' --exclude='.agents/' \
-  --exclude='venv/' --exclude='.DS_Store' \
+  --exclude='venv/' --exclude='.DS_Store' --exclude='/results/' \
   ./ "$HOST":~/app/p2rag-impl/
 printf '%s dirty_entries=%s\n' "$HASH" "$DIRTY" | ssh "$HOST" 'cat > ~/app/p2rag-impl/GIT_HASH'
 echo "rsynced to $HOST:~/app/p2rag-impl/ at $HASH (dirty: $DIRTY)"

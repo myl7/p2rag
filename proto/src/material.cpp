@@ -141,6 +141,7 @@ bool MaterialFile::LoadFile(const std::string &path) {
     kmax_ = h.kmax;
     qid_ = h.qid;
     attempt_ = h.attempt;
+    party_ = h.party;
     for (int l = 0; l < 3; l++) {
         p_.lvl_type[l] = (int)h.lvl_type[l];
         p_.lvl_m[l] = h.lvl_m[l];
@@ -172,6 +173,16 @@ bool MaterialFile::LoadFile(const std::string &path) {
     }
     f_masks = (const uint64_t *)(base_ + lay_.off_f_masks);
     used_bytes_ = 0;
+    return true;
+}
+
+bool MaterialFile::LoadFileFor(const std::string &path, uint32_t qid, uint32_t attempt, int party) {
+    if (!LoadFile(path)) return false;
+    if (qid_ != qid || attempt_ != attempt || party_ != (uint32_t)party) {
+        fprintf(stderr, "query material %s names qid %u attempt %u party %u, want %u/%u/%d\n",
+            path.c_str(), qid_, attempt_, party_, qid, attempt, party);
+        return false;
+    }
     return true;
 }
 

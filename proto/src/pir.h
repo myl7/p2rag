@@ -59,7 +59,20 @@ struct PirLayout {
     static PirLayout Build(uint32_t N, uint32_t B, const uint8_t salt[16]);
     // In-bucket position of document j in bucket b (j must be in b).
     uint32_t PositionOf(uint32_t b, uint32_t j) const;
+    // On-disk form: header (magic, version, N, B, salt), counts, docs.
+    // Load returns false unless the file holds exactly this (N, B, salt).
+    bool Save(const std::string &path, uint32_t N, const uint8_t salt[16]) const;
+    static bool Load(
+        const std::string &path, uint32_t N, uint32_t B, const uint8_t salt[16], PirLayout *out);
 };
+
+// Prepares the user's layout of (N, B, salt) in the in-memory cache that
+// PirFetch uses: loads <cache_dir>/pirlayout-<N>-<B>-<salt hex>.bin when it
+// holds this layout, otherwise builds the layout and writes that file
+// (with an empty cache_dir it only builds). Returns the time spent in ms;
+// *built tells whether the layout was built.
+double PirPrepareUserLayout(
+    uint32_t N, uint32_t B, const uint8_t salt[16], const std::string &cache_dir, bool *built);
 
 // Request size of a layout: qid plus one key per bucket.
 size_t PirRequestBytes(const PirLayout &lay);
@@ -101,7 +114,9 @@ bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16]
 class PirService {
 public:
     // Maps <share_dir>/store.bin (N rows of doc_len + 16 bytes), this
-    // server's own copy of the ciphertext store.
+    // server's own copy of the ciphertext store, and builds the layout of
+    // every k class the profile table supports for N, so no query pays
+    // for a layout.
     PirService(int party, const std::string &share_dir, uint32_t N, uint32_t doc_len,
         const uint8_t salt[16]);
     ~PirService();
@@ -112,20 +127,28 @@ public:
     uint32_t doc_len() const {
         return doc_len_;
     }
+    // Time spent building the layouts at construction (ms) and their count.
+    double layout_build_ms() const {
+        return layout_build_ms_;
+    }
+    size_t layout_count() const;
     size_t answer_bytes(uint32_t k) const {
         return (size_t)LayoutFor(k).B * (doc_len_ + 16);
     }
 
     // Computes the B answer blocks for an already-read, qid-validated
     // request of the class of k and sends them (status byte then blocks).
-    // answer_ns receives the compute time, bytes_out the answer size.
-    void AnswerFrom(const uint8_t *req, size_t req_len, uint32_t k, Transport &user,
+    // answer_ns receives the compute time, bytes_out the answer size. A
+    // request whose size is not the class's request size gets the refusal
+    // status byte instead, and the call returns false.
+    bool AnswerFrom(const uint8_t *req, size_t req_len, uint32_t k, Transport &user,
         int64_t *answer_ns, int64_t *bytes_out);
 
 private:
     struct Impl;
     mutable Impl *impl_ = nullptr;
     uint32_t doc_len_ = 0;
+    double layout_build_ms_ = 0;
 };
 
 }  // namespace p2rag

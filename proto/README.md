@@ -26,8 +26,9 @@ The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
   reference top-k, tiny JSON writer, argv helpers.
 - `src/prng.{h,cpp}` — AES-128-CTR keystream (OpenSSL, AES-NI) with
   seeking, used by the dealer for all bulk randomness.
-- `src/transport.{h,cpp}` — TCP transport + delay/bandwidth shim +
-  per-phase byte/round/wait counters. One framed message = one round.
+- `src/transport.{h,cpp}` — TCP transport + delay/bandwidth shim (each
+  direction a FIFO link) + per-phase byte/round/wait counters. One framed
+  message = one round.
 - `src/dcf_wrap.{h,cu}` — the only place the fss library is touched;
   runtime input widths 43..57 bits (34 + ceil(log2 N) for N up to 2^23).
 - `src/profiles.{h,cpp}` + `src/profiles.inc` (generated) — the fixed
@@ -41,9 +42,11 @@ The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
   document plaintext packing, and the .npy/raw and JSONL readers.
 - `src/query.{h,cpp}` — the server side of one query (validity gate, dot
   product, shuffle, selection levels, final stage, payload, and the
-  user-connection serving loop).
+  serving session over all user connections).
 - `src/main_dealer.cpp`, `main_server.cpp`, `main_user.cpp` — the binaries
   `p2rag_dealer` (setup / import / material), `p2rag_server`, `p2rag_user`.
+- `src/main_probe.cpp` — `p2rag_probe`: RTT (median of 1000 one-byte
+  ping-pongs) and bandwidth (64 MiB each way) of a link over the transport.
 - `src/tests.cpp` — unit + e2e tests (`p2rag_test`), including the
   exhaustive-k tie harness and the big-N restart-rate harness.
 - `src/fss_test.cu` — direct tests of the vendored-fss compact key layout
@@ -118,17 +121,20 @@ from environment variables via `scripts/tie_harness.sh` and
 D=/dev/shm/p2rag-impl-demo
 M=/dev/shm/p2rag-impl-demo-mat
 ./build/proto/p2rag_dealer setup    --dir $D --N 16384 --seed <32 hex>
+# Material for the next qid: the larger of the servers' durable marks
+# (0 on a fresh setup), under a fresh material seed every time.
+Q=$(cat $D/s0/qid_mark $D/s1/qid_mark 2>/dev/null | sort -n | tail -1)
 ./build/proto/p2rag_dealer material --dir $D --out $M --N 16384 --k 16 \
-    --queries 1 --attempts 2 --seed <32 hex>
-# S0 (NUMA node 0, physical cores 0-35)
-numactl --physcpubind=0-35 --membind=0 ./build/proto/p2rag_server \
+    --queries 1 --attempts 2 --qid-start ${Q:-0} --seed auto
+# S0 (NUMA node 0)
+numactl --cpunodebind=0 --membind=0 ./build/proto/p2rag_server \
     --party 0 --public $D/public.bin --share-dir $D/s0 --qdir $M/s0 \
-    --N 16384 --queries 1 \
+    --N 16384 --queries 1 --qid-start ${Q:-0} \
     --peer-port 24680 --user-port 24681 --threads 36 --out /tmp/s0.jsonl &
-# S1 (NUMA node 1, physical cores 36-71)
-numactl --physcpubind=36-71 --membind=1 ./build/proto/p2rag_server \
+# S1 (NUMA node 1)
+numactl --cpunodebind=1 --membind=1 ./build/proto/p2rag_server \
     --party 1 --public $D/public.bin --share-dir $D/s1 --qdir $M/s1 \
-    --N 16384 --queries 1 \
+    --N 16384 --queries 1 --qid-start ${Q:-0} \
     --peer-host 127.0.0.1 --peer-port 24680 --user-port 24682 \
     --threads 36 --delay-ns 500000 --out /tmp/s1.jsonl &
 ./build/proto/p2rag_user --port0 24681 --port1 24682 --queries 1 \
@@ -144,16 +150,42 @@ directories; no server binary opens `dealer/`. The user reads `X.bin` only
 in test mode, through `--x-file`. The document length `--L` must be a
 multiple of 16 bytes and at most 2^36 - 32.
 
-`--delay-ns` is the one-way shim delay; `--bw-bytes-per-s` the shim
-bandwidth (0 = unlimited). The user's request carries its user id
+`--delay-ns` is the one-way shim delay of the server-server link;
+`--bw-bytes-per-s` its bandwidth (0 = unlimited); `--user-delay-ns` and
+`--user-bw-bytes-per-s` shape the user links (the user binary takes the
+same values as `--delay-ns`/`--bw-bytes-per-s`). Before READY a server
+builds the PIR layout of every k class and prints a STARTUP line with its
+one-time costs; the user caches its layout per (N, B, salt) in
+`--layout-cache DIR`. The user's request carries its user id
 (`--user-id`, default 0), k and the query shares. The qid is the servers'
-sequence number (starting at `--qid-start`): both advance it after every
-request whatever the outcome, so no qid's material is used twice. Right
-after reading a request the two servers exchange one fixed-length
-public-check frame (user id, qid, k, and three bits: request well formed,
-material for this qid and k's class available, budget ok) and both reject
-unless the frames agree and every bit is set. A frame that cannot be
-parsed closes only that user connection; the server accepts the next one.
+sequence number: both advance it after every
+request whatever the outcome, and retire its material (renamed to `.used`,
+then deleted), so no qid's material is used twice, also not after a server
+restart. Each server keeps a durable high-water mark of the qid sequence
+in its share directory (`qid_mark`, written with fsync and rename before
+the frame of any qid at or above it, reserved in blocks of 1024) and starts
+there; `--qid-start` may raise the start (both servers must start at the
+same qid, e.g. the larger of their marks) but never lower it, so material
+regenerated for a used qid, even from the same seed, is never served.
+Material for a run starts at that qid and uses a fresh seed (`--seed
+auto`). Each server holds any number of user connections; a connection's
+first request binds its user id. S0 takes the earliest pending request
+half and sends its public-check frame (user id, qid, k, attempt budget A,
+and three bits: request well formed, material for this qid and k's class
+available, budget ok); S1 answers with the frame of that user's next half
+(waiting for it if needed); both reject unless the frames agree and every
+bit is set. An unparsable frame on a bound connection is paired like a
+request; both servers reply reject and close that user's connection.
+When S1 has no half of the user S0 names within `--pair-timeout-ms`
+(default 5000) it answers with an unparsable half, and when a connection
+closes while it still holds request halves, one unparsable half takes
+their place; either way both servers reject, consume the qid, and close
+that user's connections, so their per-user queues stay in step. The user
+id is self-declared at the first request on a connection; a deployment
+needs an authenticated channel that sets it (the budget is per id and
+means nothing without it). A user must finish a query's PIR batch before
+sending its next request. The user-link shim clamps a send timestamp in
+the future to the receive time.
 `--budget DOCS` on the servers caps the documents released per user id
 (default: no limit); k is charged when the first attempt passes the
 validity gate (also if every attempt later restarts), and a rejected query is not charged. The servers then resolve the
@@ -174,7 +206,21 @@ released index to the source id; re-encrypting an updated document needs
 a fresh K_j). The user verifies the returned selection against the
 plaintext composite-key top-k and exits 1 on any mismatch or reject, 3 when
 the only problem is a restart failure. Supported k is 1 to min(1024, N/32);
-anything else is rejected at the dealer and at both servers.
+anything else is rejected at the dealer and at both servers. Each query's
+share p^(0) and PIR randomness come fresh from the OS; `--seed` only
+derives the synthetic test queries.
+
+## Measurements
+
+`scripts/run_local.py f6 --stage lat36|lat1|net|restart|tput --csv F`
+(single host) and `scripts/cross_run.py --f6 --csv F` (S1 on the second
+host, run from a machine that reaches both) write one row per query into
+`results/F6/F` (columns documented in `results/F6/columns.csv`) and the
+one-time costs into `results/F6/onetime.csv`; deployments stay up for a
+point, material is generated per qid outside the timed region, and timed
+queries hold the shared benchmark lock. `scripts/matrix_summarize.py --f6
+results/F6` prints the tables; `profiles/restart_study.py` runs the
+simulator part of the restart study.
 
 ## Regenerating the profiles
 

@@ -58,7 +58,11 @@ def attempt(N, k, levels, caps, trace=None):
   n, kk, used = N, k, 0
   for lvl, (typ, m) in enumerate(levels):
     if kk >= n: return True, used, ""
-    if n <= m: return True, used + n * (n - 1) // 2, ""
+    if n <= m:
+      # The code skips the level and goes to the final stage, which still
+      # needs the set to fit the final capacity F = caps[2].
+      if n > caps[-1]: return False, used, "capF"
+      return True, used + n * (n - 1) // 2, ""
     S = sample_ranks(n, m)
     used += m * (m - 1) // 2
     if typ == "F":

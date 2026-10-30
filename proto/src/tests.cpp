@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -147,6 +148,131 @@ uint32_t RunGadget(int in_bits, uint64_t w0a, uint64_t w1a, uint64_t w0b, uint64
 
 // Gadget property test at several widths: forced rhos near every wrap
 // boundary and ties.
+// The shim models each direction as a FIFO link: back-to-back messages
+// queue behind each other, so n messages of b bytes arrive no earlier than
+// n * b / bw + delay after the first send. A close between frames reads
+// as kRecvClosed.
+void TestTransportShim() {
+    int lfd = ListenOn(0);
+    sockaddr_in addr;
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (sockaddr *)&addr, &alen);
+    const int port = ntohs(addr.sin_port);
+    const int cfd = ConnectRetry("127.0.0.1", port, 100, 20);
+    const int afd = AcceptConn(lfd);
+    close(lfd);
+    const int64_t delay = 2000000;  // 2 ms
+    const double bw = 1e6;          // 1 MB/s
+    std::unique_ptr<Transport> a(new Transport(afd, delay, bw));
+    std::unique_ptr<Transport> c(new Transport(cfd, delay, bw));
+    const size_t len = 10000;
+    std::vector<uint8_t> buf(len, 7);
+    const int64_t t0 = NowNs();
+    for (int i = 0; i < 3; i++) c->Send(kPhUser, buf.data(), len);
+    for (int i = 0; i < 3; i++) a->Recv(kPhUser, buf.data(), len);
+    const double ms = (double)(NowNs() - t0) / 1e6;
+    const double want = 3 * (double)(len + 13) / bw * 1e3 + 2.0;
+    CHECK(ms >= want - 0.1 && ms < want + 50);
+    c.reset();  // closes the connection between frames
+    uint8_t req[8];
+    size_t got_len = 0;
+    const int got = a->RecvEither(kPhUser, req, sizeof(req), kPhPir, req, sizeof(req), &got_len);
+    CHECK(got == Transport::kRecvClosed);
+    printf("transport shim: 3 x %zu B at 1 MB/s + 2 ms in %.1f ms (want %.1f), clean close %s\n",
+        len, ms, want, got == Transport::kRecvClosed ? "ok" : "BAD");
+    // Throwing mode: a close in the middle of a frame and a peer that
+    // closes during an Exchange raise TransportError (no exit, no spin).
+    bool mid_ok = false, exch_ok = false;
+    {
+        PairRun pr;
+        pr.t0->SetThrowOnError(true);
+        uint8_t hdr_part[5] = {(uint8_t)kPhUser, 0, 0, 0, 0};
+        if (send(pr.t1->fd(), hdr_part, sizeof(hdr_part), MSG_NOSIGNAL) != 5) mid_ok = false;
+        pr.t1.reset();
+        try {
+            pr.t0->RecvEither(kPhUser, req, sizeof(req), kPhPir, req, sizeof(req), &got_len);
+        } catch (const TransportError &) {
+            mid_ok = true;
+        }
+    }
+    {
+        PairRun pr;
+        pr.t0->SetThrowOnError(true);
+        pr.t1.reset();
+        uint8_t x[4] = {0}, y[4];
+        try {
+            pr.t0->Exchange(kPhCheck, x, 4, y, 4);
+        } catch (const TransportError &) {
+            exch_ok = true;
+        }
+    }
+    CHECK(mid_ok && exch_ok);
+    printf("transport errors: mid-frame close %s, peer close in exchange %s\n",
+        mid_ok ? "ok" : "BAD", exch_ok ? "ok" : "BAD");
+    // A send timestamp in the future is clamped: the shim receiver does
+    // not sleep until it.
+    {
+        int lfd2 = ListenOn(0);
+        sockaddr_in ad;
+        socklen_t al = sizeof(ad);
+        getsockname(lfd2, (sockaddr *)&ad, &al);
+        const int cfd2 = ConnectRetry("127.0.0.1", ntohs(ad.sin_port), 100, 20);
+        Transport rx(AcceptConn(lfd2), 1000000, 0);  // 1 ms delay
+        close(lfd2);
+        uint8_t frame[13 + 4];
+        frame[0] = (uint8_t)kPhUser;
+        const int64_t future = NowNs() + 3600ll * 1000000000ll;
+        memcpy(frame + 1, &future, 8);
+        const uint32_t four = 4;
+        memcpy(frame + 9, &four, 4);
+        memset(frame + 13, 1, 4);
+        const int64_t t1 = NowNs();
+        bool sent = send(cfd2, frame, sizeof(frame), MSG_NOSIGNAL) == (ssize_t)sizeof(frame);
+        uint8_t got4[4];
+        rx.Recv(kPhUser, got4, 4);
+        const double wait_ms = (double)(NowNs() - t1) / 1e6;
+        close(cfd2);
+        const bool clamp_ok = sent && wait_ms < 100;
+        CHECK(clamp_ok);
+        printf("shim: future send timestamp clamped (%.1f ms) -> %s\n", wait_ms,
+            clamp_ok ? "ok" : "BAD");
+    }
+    // Accept under descriptor exhaustion: AcceptOnce returns -1 (EMFILE)
+    // instead of ending the process, and accepts once a descriptor is free.
+    {
+        int lfd3 = ListenOn(0);
+        sockaddr_in ad;
+        socklen_t al = sizeof(ad);
+        getsockname(lfd3, (sockaddr *)&ad, &al);
+        const int cfd3 = ConnectRetry("127.0.0.1", ntohs(ad.sin_port), 100, 20);
+        rlimit old;
+        getrlimit(RLIMIT_NOFILE, &old);
+        std::vector<int> fill;
+        rlimit lim = old;
+        lim.rlim_cur = (rlim_t)(cfd3 + 64);
+        setrlimit(RLIMIT_NOFILE, &lim);
+        for (;;) {
+            const int d = dup(lfd3);
+            if (d < 0) break;
+            fill.push_back(d);
+        }
+        const int first = AcceptOnce(lfd3);
+        if (!fill.empty()) {
+            close(fill.back());
+            fill.pop_back();
+        }
+        const int second = AcceptOnce(lfd3);
+        for (int d : fill) close(d);
+        setrlimit(RLIMIT_NOFILE, &old);
+        const bool acc_ok = first == -1 && second >= 0;
+        if (second >= 0) close(second);
+        close(cfd3);
+        close(lfd3);
+        CHECK(acc_ok);
+        printf("accept under EMFILE: transient -1, then accepted -> %s\n", acc_ok ? "ok" : "BAD");
+    }
+}
+
 void TestGadget() {
     std::mt19937_64 rng(424242);
     int fails = 0, total = 0;
@@ -1117,6 +1243,26 @@ void TestPlaintextAttack() {
 // returns the reject status at the fixed point, the next query on the same
 // connection works, and a request whose k differs between the two servers
 // is rejected the same way.
+// Reconstructs (w, j, K_j) rows from the two payloads.
+struct ReleasedRow {
+    uint64_t w, k_lo, k_hi;
+    uint32_t j;
+};
+std::vector<ReleasedRow> ReleasedRows(
+    const std::vector<uint64_t> &pl0, const std::vector<uint64_t> &pl1, uint32_t k, uint32_t N) {
+    const uint64_t wmask = (1ull << (kScoreBits + CeilLog2(N) + 1)) - 1;
+    std::vector<ReleasedRow> rows(k);
+    for (uint32_t i = 0; i < k; i++) {
+        rows[i].w = (pl0[i * 4] + pl1[i * 4]) & wmask;
+        rows[i].j = (uint32_t)(pl0[i * 4 + 1] + pl1[i * 4 + 1]);
+        rows[i].k_lo = pl0[i * 4 + 2] + pl1[i * 4 + 2];
+        rows[i].k_hi = pl0[i * 4 + 3] + pl1[i * 4 + 3];
+    }
+    std::sort(rows.begin(), rows.end(),
+        [](const ReleasedRow &a, const ReleasedRow &b) { return a.w > b.w; });
+    return rows;
+}
+
 void TestServeE2E() {
     char tmpl[] = "/dev/shm/p2rag-impl-serve-XXXXXX";
     std::string dir = mkdtemp(tmpl);
@@ -1183,28 +1329,42 @@ void TestServeE2E() {
             return Ask(kk, uu, p);
         }
     };
+    // Runs both servers in-process as one session each over n_users user
+    // connection pairs (attempt budget `attempts[b]` on server b), while
+    // `drive` plays the users. Returns true iff both sessions served nq
+    // requests without a fatal result.
+    auto RunServeN =
+        [&](const std::string mat_root[2], uint32_t nq, uint64_t limit, uint32_t n_users,
+            const std::function<void(std::vector<UserSide> &)> &drive, const uint32_t attempts[2]) {
+            PairRun peer;
+            std::vector<std::unique_ptr<PairRun>> conn[2];
+            for (int b = 0; b < 2; b++)
+                for (uint32_t i = 0; i < n_users; i++) conn[b].emplace_back(new PairRun);
+            std::atomic<bool> ok0{true}, ok1{true};
+            auto srv = [&](int party, Transport *peert, std::atomic<bool> &ok) {
+                CorpusShares s(N, kEmbdim, ServerDir(dir, party), 4);
+                ServerState state;
+                state.budget = limit;
+                ServerSession sess(party, s, ksh[party].data(), ServerDir(mat_root[party], party),
+                    attempts[party], nullptr, *peert, state, nullptr);
+                for (auto &c : conn[party]) sess.AddUser(c->t0.get(), false);
+                if (sess.Serve(nq) != ServeResult::kServed || state.handled != nq) ok = false;
+            };
+            std::thread t0(srv, 0, peer.t0.get(), std::ref(ok0));
+            std::thread t1(srv, 1, peer.t1.get(), std::ref(ok1));
+            std::vector<UserSide> us;
+            for (uint32_t i = 0; i < n_users; i++)
+                us.push_back(UserSide{{conn[0][i]->t1.get(), conn[1][i]->t1.get()}, &rng});
+            drive(us);
+            t0.join();
+            t1.join();
+            return ok0 && ok1;
+        };
+    const uint32_t one_attempt[2] = {1, 1};
     auto RunServe = [&](const std::string mat_root[2], uint32_t nq, uint64_t limit,
                         const std::function<void(UserSide &)> &drive) {
-        PairRun peer, u0, u1;
-        std::atomic<bool> ok0{true}, ok1{true};
-        auto srv = [&](int party, Transport *user, Transport *peert, std::atomic<bool> &ok) {
-            CorpusShares s(N, kEmbdim, ServerDir(dir, party), 4);
-            ServerState state;
-            state.budget = limit;
-            for (uint32_t q = 0; q < nq; q++) {
-                QueryStats st;
-                if (ServeUserQuery(party, s, ksh[party].data(), ServerDir(mat_root[party], party),
-                        1, *user, *peert, state, &st) != ServeResult::kServed)
-                    ok = false;
-            }
-        };
-        std::thread t0(srv, 0, u0.t0.get(), peer.t0.get(), std::ref(ok0));
-        std::thread t1(srv, 1, u1.t0.get(), peer.t1.get(), std::ref(ok1));
-        UserSide us{{u0.t1.get(), u1.t1.get()}, &rng};
-        drive(us);
-        t0.join();
-        t1.join();
-        return ok0 && ok1;
+        return RunServeN(
+            mat_root, nq, limit, 1, [&](std::vector<UserSide> &us) { drive(us[0]); }, one_attempt);
     };
     const std::string same[2] = {dir, dir};
     auto Both = [](std::pair<uint8_t, uint8_t> st, uint8_t want) {
@@ -1291,51 +1451,64 @@ void TestServeE2E() {
     for (uint32_t qid = 0; qid < 6; qid++) DealerMaterial(dir, dir, qp1, qid, 0, seed, nullptr);
     {
         bool fine = true;
-        bool ok = RunServe(same, 6, 20, [&](UserSide &u) {
-            fine &= Both(u.Ask(16, 7, honest), kReplyOk);
-            fine &= Both(u.Ask(16, 7, honest), kReplyReject);
-            fine &= Both(u.Ask(4, 7, honest), kReplyOk);
-            fine &= Both(u.Ask(1, 7, honest), kReplyReject);   // 20 + 1 > 20
-            fine &= Both(u.Ask(16, 8, attack), kReplyReject);  // gate, not charged
-            fine &= Both(u.Ask(16, 8, honest), kReplyOk);      // user 8 still has 20
-        });
+        bool ok = RunServeN(
+            same, 6, 20, 2,
+            [&](std::vector<UserSide> &us) {
+                UserSide &u = us[0], &v = us[1];
+                fine &= Both(u.Ask(16, 7, honest), kReplyOk);
+                fine &= Both(u.Ask(16, 7, honest), kReplyReject);
+                fine &= Both(u.Ask(4, 7, honest), kReplyOk);
+                fine &= Both(u.Ask(1, 7, honest), kReplyReject);   // 20 + 1 > 20
+                fine &= Both(v.Ask(16, 8, attack), kReplyReject);  // gate, not charged
+                fine &= Both(v.Ask(16, 8, honest), kReplyOk);      // user 8 still has 20
+            },
+            one_attempt);
         CHECK(ok && fine);
         printf("serve e2e: budget 20 (16 ok, 16 rejected, 4 ok, per-user counters) -> %s\n",
             ok && fine ? "ok" : "FAIL");
     }
 
-    // --- Part 5: S0's user connection carries a frame that is neither a
-    // query nor a PIR request. S0 sends S1 the public-check frame of qid 0
-    // with all bits 0, so S1 rejects its (valid) request; S0 replies
-    // reject, closes only that user connection, and serves the next
-    // connection with qid 1, in sync with S1.
-    for (uint32_t qid = 0; qid < 2; qid++) DealerMaterial(dir, dir, qp1, qid, 0, seed, nullptr);
+    // --- Part 5: connection rules. User 3 (connection pair A) binds its
+    // connections with an honest query (qid 0), then sends a frame to S0
+    // that is neither a query nor a PIR request and a valid half to S1. S0
+    // names user 3 with half = unparsable, S1 takes user 3's half: both
+    // reply reject with qid 1 and both close user 3's connections. A
+    // request with another user id on a bound connection (pair B, bound to
+    // 4) works (qid 2). A second connection claiming the bound id 4 (pair
+    // C) is refused before any frame (reject naming the next qid, 3, which
+    // is not consumed). A request with another user id on B's bound
+    // connection is ill-formed and rejected (qid 3).
+    for (uint32_t qid = 0; qid < 4; qid++) DealerMaterial(dir, dir, qp1, qid, 0, seed, nullptr);
     {
-        PairRun peer, u0a, u0b, u1;
-        ServeResult rc0a = ServeResult::kFatal, rc0b = ServeResult::kFatal,
-                    rc1 = ServeResult::kFatal;
-        std::thread t0([&] {
-            CorpusShares s(N, kEmbdim, ServerDir(dir, 0), 4);
+        bool fine = true;
+        uint32_t open_after[2] = {9, 9};
+        PairRun peer;
+        PairRun c[2][3];
+        std::atomic<bool> ok0{true}, ok1{true};
+        auto srv = [&](int party, Transport *peert, std::atomic<bool> &ok) {
+            CorpusShares s(N, kEmbdim, ServerDir(dir, party), 4);
             ServerState state;
-            rc0a = ServeConnection(0, s, ksh[0].data(), ServerDir(dir, 0), 2, 1, nullptr, *u0a.t0,
-                *peer.t0, state, nullptr);
-            rc0b = ServeConnection(0, s, ksh[0].data(), ServerDir(dir, 0), 2, 1, nullptr, *u0b.t0,
-                *peer.t0, state, nullptr);
-        });
-        std::thread t1([&] {
-            CorpusShares s(N, kEmbdim, ServerDir(dir, 1), 4);
-            ServerState state;
-            rc1 = ServeConnection(1, s, ksh[1].data(), ServerDir(dir, 1), 2, 1, nullptr, *u1.t0,
-                *peer.t1, state, nullptr);
-        });
-        UserSide ua{{u0a.t1.get(), u1.t1.get()}, &rng};
+            ServerSession sess(party, s, ksh[party].data(), ServerDir(dir, party), 1, nullptr,
+                *peert, state, nullptr);
+            for (int i = 0; i < 3; i++) sess.AddUser(c[party][i].t0.get(), false);
+            if (sess.Serve(4) != ServeResult::kServed || state.next_qid != 4) ok = false;
+            open_after[party] = (uint32_t)sess.open_connections();
+        };
+        std::thread t0(srv, 0, peer.t0.get(), std::ref(ok0));
+        std::thread t1(srv, 1, peer.t1.get(), std::ref(ok1));
+        UserSide ua{{c[0][0].t1.get(), c[1][0].t1.get()}, &rng};
+        UserSide ub{{c[0][1].t1.get(), c[1][1].t1.get()}, &rng};
+        UserSide uc{{c[0][2].t1.get(), c[1][2].t1.get()}, &rng};
+        fine &= Both(ua.Ask(16, 3, honest), kReplyOk);
         const uint8_t junk[5] = {1, 2, 3, 4, 5};
         ua.t[0]->Send(kPhUser, junk, sizeof(junk));
         std::vector<uint64_t> p0(kEmbdim), p1(kEmbdim);
         for (int t = 0; t < kEmbdim; t++) p0[t] = rng();
         for (int t = 0; t < kEmbdim; t++) p1[t] = honest[t] - p0[t];
         std::vector<uint8_t> req(kUserRequestBytes, 0);
+        const uint64_t uid3 = 3;
         const uint32_t k16 = 16;
+        memcpy(req.data(), &uid3, 8);
         memcpy(req.data() + 8, &k16, 4);
         memcpy(req.data() + 12, p1.data(), (size_t)kEmbdim * 8);
         ua.t[1]->Send(kPhUser, req.data(), req.size());
@@ -1345,18 +1518,337 @@ void TestServeE2E() {
         uint32_t qa = 9, qb = 9;
         memcpy(&qa, ha + 1, 4);
         memcpy(&qb, hb + 1, 4);
-        bool fine = ha[0] == kReplyReject && hb[0] == kReplyReject && qa == 0 && qb == 0;
-        UserSide ub{{u0b.t1.get(), u1.t1.get()}, &rng};
-        fine &= Both(ub.Ask(16, 0, honest), kReplyOk);
-        fine &= ub.last_qid[0] == 1 && ub.last_qid[1] == 1;
+        fine &= ha[0] == kReplyReject && hb[0] == kReplyReject && qa == 1 && qb == 1;
+        // Both servers closed user 3's connections: the next read sees EOF.
+        for (int b = 0; b < 2; b++) {
+            uint8_t x[8];
+            size_t xl = 0;
+            fine &= ua.t[b]->RecvEither(kPhUser, x, 8, kPhPir, x, 8, &xl) == Transport::kRecvClosed;
+        }
+        const uint32_t kk[2] = {16, 16};
+        const uint64_t u45[2] = {4, 5};
+        fine &= Both(ub.Ask(16, 4, honest), kReplyOk) && ub.last_qid[0] == 2;
+        // A second connection with id 4 is refused before any frame.
+        {
+            std::vector<uint8_t> r(kUserRequestBytes, 0);
+            const uint64_t uid4 = 4;
+            memcpy(r.data(), &uid4, 8);
+            memcpy(r.data() + 8, &k16, 4);
+            for (int b = 0; b < 2; b++) uc.t[b]->Send(kPhUser, r.data(), r.size());
+            for (int b = 0; b < 2; b++) {
+                uint8_t h[kReplyHeaderBytes];
+                uc.t[b]->Recv(kPhUser, h, sizeof(h));
+                uint32_t q = 9;
+                memcpy(&q, h + 1, 4);
+                fine &= h[0] == kReplyReject && q == 3;
+            }
+        }
+        // Bound to 4: halves naming 4 and 5 are ill-formed on S1 only, the
+        // frames still pair user 4, and both reject (qid 3). nq = 4 is
+        // reached; pair B stays open.
+        fine &= Both(ub.Ask(kk, u45, honest), kReplyReject) && ub.last_qid[0] == 3;
         t0.join();
         t1.join();
-        fine &= rc0a == ServeResult::kUserClosed && rc0b == ServeResult::kServed &&
-            rc1 == ServeResult::kServed;
+        fine &= ok0 && ok1 && open_after[0] == 1 && open_after[1] == 1;
         CHECK(fine);
         printf(
-            "serve e2e: unparseable frame closes only that user connection, peer rejects, "
-            "next connection works -> %s\n",
+            "serve e2e: unparseable half closes the user on both servers (qid 1), other user id "
+            "on a bound connection rejected, duplicate id refused -> %s\n",
+            fine ? "ok" : "FAIL");
+    }
+
+    // --- Part 6: two users whose requests reach the servers in opposite
+    // order (S0 sees A then B, S1 sees B then A). S0 names A first, S1
+    // takes A's half although B's arrived earlier: both queries are served.
+    for (uint32_t qid = 0; qid < 2; qid++) DealerMaterial(dir, dir, qp1, qid, 0, seed, nullptr);
+    {
+        bool fine = true;
+        bool ok = RunServeN(
+            same, 2, UINT64_MAX, 2,
+            [&](std::vector<UserSide> &us) {
+                const std::string xd =
+                    ReadFileBytes(dir + "/dealer/X.bin", (size_t)N * kEmbdim * 8);
+                const std::vector<uint8_t> want =
+                    PlainTopK((const uint64_t *)xd.data(), honest.data(), N, kEmbdim, 16);
+                std::vector<uint8_t> req[2][2];  // [user][server]
+                for (int u = 0; u < 2; u++) {
+                    std::vector<uint64_t> p0(kEmbdim), p1(kEmbdim);
+                    for (int t = 0; t < kEmbdim; t++) p0[t] = rng();
+                    for (int t = 0; t < kEmbdim; t++) p1[t] = honest[t] - p0[t];
+                    const uint64_t uid = 10 + u;
+                    const uint32_t k = 16;
+                    for (int b = 0; b < 2; b++) {
+                        req[u][b].assign(kUserRequestBytes, 0);
+                        memcpy(req[u][b].data(), &uid, 8);
+                        memcpy(req[u][b].data() + 8, &k, 4);
+                        memcpy(
+                            req[u][b].data() + 12, (b == 0 ? p0 : p1).data(), (size_t)kEmbdim * 8);
+                    }
+                }
+                us[1].t[1]->Send(kPhUser, req[1][1].data(), kUserRequestBytes);  // B -> S1
+                usleep(100000);
+                us[0].t[0]->Send(kPhUser, req[0][0].data(), kUserRequestBytes);  // A -> S0
+                usleep(100000);
+                us[1].t[0]->Send(kPhUser, req[1][0].data(), kUserRequestBytes);  // B -> S0
+                usleep(100000);
+                us[0].t[1]->Send(kPhUser, req[0][1].data(), kUserRequestBytes);  // A -> S1
+                uint32_t qids[2][2];
+                for (int u = 0; u < 2; u++) {
+                    uint8_t h[2][kReplyHeaderBytes];
+                    std::vector<uint64_t> pl[2];
+                    for (int b = 0; b < 2; b++) {
+                        us[u].t[b]->Recv(kPhUser, h[b], kReplyHeaderBytes);
+                        memcpy(&qids[u][b], h[b] + 1, 4);
+                        fine &= h[b][0] == kReplyOk;
+                        pl[b].resize(16 * 4);
+                        if (h[b][0] == kReplyOk)
+                            us[u].t[b]->Recv(kPhUser, pl[b].data(), pl[b].size() * 8);
+                    }
+                    // The reconstructed rows are the plaintext top-16.
+                    std::vector<ReleasedRow> rows = ReleasedRows(pl[0], pl[1], 16, N);
+                    for (const ReleasedRow &r : rows) fine &= r.j < N && want[r.j];
+                }
+                // A was named first (earliest at S0): qid 0 for A, 1 for B.
+                fine &= qids[0][0] == 0 && qids[0][1] == 0 && qids[1][0] == 1 && qids[1][1] == 1;
+            },
+            one_attempt);
+        CHECK(ok && fine);
+        printf("serve e2e: two users in opposite arrival order at S0/S1 both served -> %s\n",
+            ok && fine ? "ok" : "FAIL");
+    }
+
+    // --- Part 7: the attempt budget A is in the frame. S0 runs with A = 1,
+    // S1 with A = 2 (both hold the files): both reject at the public
+    // checks; no attempt starts.
+    for (uint32_t att = 0; att < 2; att++) DealerMaterial(dir, dir, qp1, 0, att, seed, nullptr);
+    {
+        bool fine = true;
+        const uint32_t a12[2] = {1, 2};
+        bool ok = RunServeN(
+            same, 1, UINT64_MAX, 1,
+            [&](std::vector<UserSide> &us) {
+                fine &= Both(us[0].Ask(16, 0, honest), kReplyReject);
+            },
+            a12);
+        CHECK(ok && fine);
+        printf(
+            "serve e2e: attempt budgets 1/2 rejected by both -> %s\n", ok && fine ? "ok" : "FAIL");
+    }
+
+    // --- Part 8: material retirement and the header check. A served qid's
+    // files are gone afterwards (renamed to .used, then deleted), so a
+    // restarted server pair with the same qid start rejects at the
+    // material check. A file copied to another qid's name is refused (its
+    // header names qid 0).
+    DealerMaterial(dir, dir, qp1, 0, 0, seed, nullptr);
+    {
+        bool fine = true;
+        bool ok = RunServe(same, 1, UINT64_MAX,
+            [&](UserSide &u) { fine &= Both(u.Ask(16, 0, honest), kReplyOk); });
+        for (int b = 0; b < 2; b++) {
+            const std::string q = ServerDir(dir, b) + "/q0a0";
+            fine &=
+                access((q + ".bin").c_str(), F_OK) != 0 && access((q + ".used").c_str(), F_OK) != 0;
+        }
+        ok &= RunServe(same, 1, UINT64_MAX,
+            [&](UserSide &u) { fine &= Both(u.Ask(16, 0, honest), kReplyReject); });
+        DealerMaterial(dir, dir, qp1, 0, 0, seed, nullptr);
+        for (int b = 0; b < 2; b++) {
+            const std::string src = ServerDir(dir, b) + "/q0a0.bin";
+            const std::string dst = ServerDir(dir, b) + "/q1a0.bin";
+            fine &= rename(src.c_str(), dst.c_str()) == 0;
+            MaterialFile mf;
+            fine &= !mf.LoadFileFor(dst, 1, 0, b);
+            MaterialFile wrong_party;
+            fine &= !wrong_party.LoadFileFor(dst, 0, 0, 1 - b);
+            unlink(dst.c_str());
+        }
+        CHECK(ok && fine);
+        printf("serve e2e: used material retired (restart rejects), copied file refused -> %s\n",
+            ok && fine ? "ok" : "FAIL");
+    }
+
+    // Builds the request half of `uid` for server b (share b of p).
+    auto HalfOf = [&](uint64_t uid, uint32_t k, const std::vector<uint64_t> &p0,
+                      const std::vector<uint64_t> &p1, int b) {
+        std::vector<uint8_t> r(kUserRequestBytes, 0);
+        memcpy(r.data(), &uid, 8);
+        memcpy(r.data() + 8, &k, 4);
+        memcpy(r.data() + 12, (b == 0 ? p0 : p1).data(), (size_t)kEmbdim * 8);
+        return r;
+    };
+    auto Shares = [&](const std::vector<uint64_t> &p, std::vector<uint64_t> *p0,
+                      std::vector<uint64_t> *p1) {
+        p0->resize(kEmbdim);
+        p1->resize(kEmbdim);
+        for (int t = 0; t < kEmbdim; t++) (*p0)[t] = rng();
+        for (int t = 0; t < kEmbdim; t++) (*p1)[t] = p[t] - (*p0)[t];
+    };
+    // Runs both servers as sessions over n user pairs with the given S1
+    // pair timeout until nq requests were handled.
+    auto RunSessions = [&](uint32_t nq, int pair_ms, std::vector<std::unique_ptr<PairRun>> conn[2],
+                           uint32_t qid_start, const std::function<void()> &drive) {
+        PairRun peer;
+        std::atomic<bool> ok0{true}, ok1{true};
+        auto srv = [&](int party, Transport *peert, std::atomic<bool> &ok) {
+            CorpusShares cs(N, kEmbdim, ServerDir(dir, party), 4);
+            ServerState state;
+            state.next_qid = qid_start;
+            ServerSession sess(party, cs, ksh[party].data(), ServerDir(dir, party), 1, nullptr,
+                *peert, state, nullptr);
+            sess.SetPairTimeoutMs(pair_ms);
+            for (auto &c : conn[party]) sess.AddUser(c->t0.get(), false);
+            if (sess.Serve(nq) != ServeResult::kServed || state.next_qid != qid_start + nq)
+                ok = false;
+        };
+        std::thread t0(srv, 0, peer.t0.get(), std::ref(ok0));
+        std::thread t1(srv, 1, peer.t1.get(), std::ref(ok1));
+        drive();
+        t0.join();
+        t1.join();
+        return ok0 && ok1;
+    };
+
+    // --- Part 9: a user killed after sending only its S0 half. S0 names
+    // it; S1 has no half within its pair timeout (300 ms) and answers
+    // unparsable: both reject, qid 0 is consumed on both, and the next
+    // user is served with qid 1.
+    for (uint32_t qid = 0; qid < 2; qid++) DealerMaterial(dir, dir, qp1, qid, 0, seed, nullptr);
+    {
+        bool fine = true;
+        std::vector<std::unique_ptr<PairRun>> conn[2];
+        for (int b = 0; b < 2; b++)
+            for (int i = 0; i < 2; i++) conn[b].emplace_back(new PairRun);
+        bool ok = RunSessions(2, 300, conn, 0, [&]() {
+            std::vector<uint64_t> p0, p1;
+            Shares(honest, &p0, &p1);
+            const std::vector<uint8_t> a0 = HalfOf(21, 16, p0, p1, 0);
+            conn[0][0]->t1->Send(kPhUser, a0.data(), a0.size());
+            usleep(50000);
+            conn[0][0]->t1.reset();  // the user dies
+            conn[1][0]->t1.reset();
+            UserSide ub{{conn[0][1]->t1.get(), conn[1][1]->t1.get()}, &rng};
+            fine &= Both(ub.Ask(16, 22, honest), kReplyOk);
+            fine &= ub.last_qid[0] == 1 && ub.last_qid[1] == 1;
+        });
+        CHECK(ok && fine);
+        printf(
+            "serve e2e: user killed after its S0 half: S1 times out, both reject qid 0, next "
+            "user served with qid 1 -> %s\n",
+            ok && fine ? "ok" : "FAIL");
+    }
+
+    // --- Part 10: one-sided close with a pending half. User 31 sends its
+    // S1 half and its S1 connection fails; S1 keeps one unparsable half for
+    // user 31 in its place. S0 then gets the S0 half and names user 31; S1
+    // pairs it with the unparsable half at once (no timeout wait, here
+    // 5 s): both reject (qid 0) and close user 31. On new connections user
+    // 31 is served with qid 1, its queues on both servers in step.
+    for (uint32_t qid = 0; qid < 2; qid++) DealerMaterial(dir, dir, qp1, qid, 0, seed, nullptr);
+    {
+        bool fine = true;
+        std::vector<std::unique_ptr<PairRun>> conn[2];
+        for (int b = 0; b < 2; b++)
+            for (int i = 0; i < 2; i++) conn[b].emplace_back(new PairRun);
+        int64_t reject_ms = -1;
+        bool ok = RunSessions(2, 5000, conn, 0, [&]() {
+            std::vector<uint64_t> p0, p1;
+            Shares(honest, &p0, &p1);
+            const std::vector<uint8_t> h1 = HalfOf(31, 16, p0, p1, 1);
+            conn[1][0]->t1->Send(kPhUser, h1.data(), h1.size());
+            usleep(100000);
+            conn[1][0]->t1.reset();  // S1 link of user 31 fails
+            usleep(100000);
+            const int64_t t0 = NowNs();
+            const std::vector<uint8_t> h0 = HalfOf(31, 16, p0, p1, 0);
+            conn[0][0]->t1->Send(kPhUser, h0.data(), h0.size());
+            uint8_t hdr[kReplyHeaderBytes];
+            conn[0][0]->t1->Recv(kPhUser, hdr, sizeof(hdr));
+            reject_ms = (NowNs() - t0) / 1000000;
+            uint32_t q = 9;
+            memcpy(&q, hdr + 1, 4);
+            fine &= hdr[0] == kReplyReject && q == 0;
+            uint8_t x[8];
+            size_t xl = 0;
+            fine &= conn[0][0]->t1->RecvEither(kPhUser, x, 8, kPhPir, x, 8, &xl) ==
+                Transport::kRecvClosed;
+            UserSide u{{conn[0][1]->t1.get(), conn[1][1]->t1.get()}, &rng};
+            fine &= Both(u.Ask(16, 31, honest), kReplyOk);
+            fine &= u.last_qid[0] == 1 && u.last_qid[1] == 1;
+        });
+        fine &= reject_ms >= 0 && reject_ms < 2000;
+        CHECK(ok && fine);
+        printf(
+            "serve e2e: one-sided close with a pending half paired as unparsable (%lld ms), "
+            "both reject and close, user served again in step -> %s\n",
+            (long long)reject_ms, ok && fine ? "ok" : "FAIL");
+    }
+
+    // --- Part 11: the qid mark. A session with a mark file raises it
+    // durably above every qid it sends a frame for; a new state loads it.
+    // A material directory where the attempt file can be neither renamed
+    // nor deleted ends the session before any opening.
+    {
+        bool fine = true;
+        const std::string mark = dir + "/qid_mark_test";
+        unlink(mark.c_str());
+        ServerState st;
+        st.mark_path = mark;
+        uint32_t m = 7;
+        fine &= LoadQidMark(mark, &m) && m == 0;  // missing file reads as 0
+        fine &= st.ReserveQid(0) && st.mark == kQidReserveBlock;
+        fine &= st.ReserveQid(5) && st.mark == kQidReserveBlock;  // inside the block
+        fine &= LoadQidMark(mark, &m) && m == kQidReserveBlock;
+        fine &= st.ReserveQid(kQidReserveBlock) && st.mark == 2 * kQidReserveBlock;
+        fine &= LoadQidMark(mark, &m) && m == 2 * kQidReserveBlock;
+        fine &= access((mark + ".tmp").c_str(), F_OK) != 0;
+        {
+            FILE *f = fopen(mark.c_str(), "w");
+            fputs("garbage\n", f);
+            fclose(f);
+        }
+        fine &= !LoadQidMark(mark, &m);
+        unlink(mark.c_str());
+        CHECK(fine);
+        printf(
+            "qid mark: missing = 0, reserve in blocks of %u, durable reload, malformed refused "
+            "-> %s\n",
+            kQidReserveBlock, fine ? "ok" : "FAIL");
+    }
+    if (geteuid() != 0) {
+        // Material in read-only directories: the frames are exchanged (the
+        // .bin files are readable), the retirement fails, both sessions
+        // stop with kFatal before the attempt runs, and the files stay.
+        DealerMaterial(dir, dir, qp1, 0, 0, seed, nullptr);
+        for (int b = 0; b < 2; b++) chmod(ServerDir(dir, b).c_str(), 0555);
+        PairRun peer, u0, u1;
+        ServeResult rc[2] = {ServeResult::kServed, ServeResult::kServed};
+        auto srv = [&](int party, Transport *user, Transport *peert) {
+            CorpusShares cs(N, kEmbdim, ServerDir(dir, party), 4);
+            ServerState state;
+            ServerSession sess(party, cs, ksh[party].data(), ServerDir(dir, party), 1, nullptr,
+                *peert, state, nullptr);
+            sess.AddUser(user, false);
+            rc[party] = sess.Serve(1);
+            shutdown(user->fd(), SHUT_RDWR);
+        };
+        std::thread t0(srv, 0, u0.t0.get(), peer.t0.get());
+        std::thread t1(srv, 1, u1.t0.get(), peer.t1.get());
+        std::vector<uint64_t> p0, p1;
+        Shares(honest, &p0, &p1);
+        const std::vector<uint8_t> r0 = HalfOf(0, 16, p0, p1, 0), r1 = HalfOf(0, 16, p0, p1, 1);
+        u0.t1->Send(kPhUser, r0.data(), r0.size());
+        u1.t1->Send(kPhUser, r1.data(), r1.size());
+        t0.join();
+        t1.join();
+        bool fine = rc[0] == ServeResult::kFatal && rc[1] == ServeResult::kFatal;
+        for (int b = 0; b < 2; b++) {
+            fine &= access((ServerDir(dir, b) + "/q0a0.bin").c_str(), F_OK) == 0;
+            chmod(ServerDir(dir, b).c_str(), 0755);
+            unlink((ServerDir(dir, b) + "/q0a0.bin").c_str());
+        }
+        CHECK(fine);
+        printf("material that cannot be retired: both servers stop before any opening -> %s\n",
             fine ? "ok" : "FAIL");
     }
     std::string cmd = "rm -rf " + dir;
@@ -1364,26 +1856,6 @@ void TestServeE2E() {
 }
 
 // ---- Owner import and key-release tests. ----
-
-// Reconstructs (w, j, K_j) rows from the two payloads.
-struct ReleasedRow {
-    uint64_t w, k_lo, k_hi;
-    uint32_t j;
-};
-std::vector<ReleasedRow> ReleasedRows(
-    const std::vector<uint64_t> &pl0, const std::vector<uint64_t> &pl1, uint32_t k, uint32_t N) {
-    const uint64_t wmask = (1ull << (kScoreBits + CeilLog2(N) + 1)) - 1;
-    std::vector<ReleasedRow> rows(k);
-    for (uint32_t i = 0; i < k; i++) {
-        rows[i].w = (pl0[i * 4] + pl1[i * 4]) & wmask;
-        rows[i].j = (uint32_t)(pl0[i * 4 + 1] + pl1[i * 4 + 1]);
-        rows[i].k_lo = pl0[i * 4 + 2] + pl1[i * 4 + 2];
-        rows[i].k_hi = pl0[i * 4 + 3] + pl1[i * 4 + 3];
-    }
-    std::sort(rows.begin(), rows.end(),
-        [](const ReleasedRow &a, const ReleasedRow &b) { return a.w > b.w; });
-    return rows;
-}
 
 // Decrypts one store row with the reconstructed key and returns the
 // unpacked document.
@@ -1828,7 +2300,7 @@ void TestPirRefusal() {
     // size), so every attempt overflows and the query restart-exhausts.
     QueryParams forced = qp;
     forced.caps[0] = forced.lvl_m[1];
-    for (uint32_t qid = 0; qid < 7; qid++)
+    for (uint32_t qid = 0; qid < 8; qid++)
         for (uint32_t att = 0; att < 3; att++)
             DealerMaterial(dir, dir, qid == 3 ? forced : qp, qid, att, seed, nullptr);
     g_test_params_hook = [](uint32_t qid, QueryParams *p) {
@@ -1844,14 +2316,15 @@ void TestPirRefusal() {
     GenQueryFixed((const uint8_t *)"pir-refusal-q", kEmbdim, honest.data());
     attack[0] = 1ull << 34;
     PairRun peer, u0, u1;
+    FILE *stats0 = tmpfile();
     std::atomic<bool> ok0{true}, ok1{true};
     auto srv = [&](int party, Transport *user, Transport *peert, std::atomic<bool> &ok) {
         CorpusShares s(N, kEmbdim, ServerDir(dir, party), 4);
         PirService pir(party, ServerDir(dir, party), N, L, ctx.meta.pir_salt);
         ServerState state;
         state.budget = 52;
-        if (ServeConnection(party, s, ksh[party].data(), ServerDir(dir, party), 7, 3, &pir, *user,
-                *peert, state, nullptr) != ServeResult::kServed)
+        if (ServeConnection(party, s, ksh[party].data(), ServerDir(dir, party), 8, 3, &pir, *user,
+                *peert, state, party == 0 ? stats0 : nullptr) != ServeResult::kServed)
             ok = false;
     };
     std::thread t0(srv, 0, u0.t0.get(), peer.t0.get(), std::ref(ok0));
@@ -1959,31 +2432,67 @@ void TestPirRefusal() {
     // both reject at the public checks.
     SendReq(honest, 16);
     if (ReadStatus() != std::make_pair(kReplyReject, kReplyReject)) failures++;
-    // qid 5: k = 4 fits (c_0 = 52) and its batch is answered.
+    // qid 5: k = 4 fits (c_0 = 52). A batch of the wrong size is refused
+    // with the status byte (the servers keep running and the connection
+    // stays in sync); it was the query's one batch, so the well-formed
+    // batch after it is refused too.
     SendReq(honest, 4);
     if (ReadStatus() != std::make_pair(kReplyOk, kReplyOk)) failures++;
     ReadPayload(4);
-    SendBatch(5);
-    if (BatchStatus() != std::make_pair((uint8_t)0, (uint8_t)0)) failures++;
-    DrainBlocks();
-    // qid 6: another user, own counter, works. A batch naming the older
-    // qid 5 is refused; the batch for qid 6 is answered.
-    SendReq(honest, 16, 9);
-    if (ReadStatus() != std::make_pair(kReplyOk, kReplyOk)) failures++;
-    ReadPayload();
+    {
+        std::vector<uint8_t> bad(100, 0);
+        const uint32_t q5 = 5;
+        memcpy(bad.data(), &q5, 4);
+        u0.t1->Send(kPhPir, bad.data(), bad.size());
+        u1.t1->Send(kPhPir, bad.data(), bad.size());
+    }
+    if (BatchStatus() != std::make_pair((uint8_t)1, (uint8_t)1)) failures++;
     SendBatch(5);
     if (BatchStatus() != std::make_pair((uint8_t)1, (uint8_t)1)) failures++;
+    // qid 6: a request naming user 9 on the connection bound to user 0 is
+    // ill-formed: both reject, and a batch for it or for the older qid 5
+    // is refused.
+    SendReq(honest, 16, 9);
+    if (ReadStatus() != std::make_pair(kReplyReject, kReplyReject)) failures++;
     SendBatch(6);
-    if (BatchStatus() != std::make_pair((uint8_t)0, (uint8_t)0)) failures++;
-    DrainBlocks();
+    if (BatchStatus() != std::make_pair((uint8_t)1, (uint8_t)1)) failures++;
+    SendBatch(5);
+    if (BatchStatus() != std::make_pair((uint8_t)1, (uint8_t)1)) failures++;
+    // qid 7: the last request (the session serves 8). User 0's budget is
+    // spent (c_0 = 52): k = 1 is rejected at the public checks. The servers
+    // stop after it, so every batch above had to come before it.
+    SendReq(honest, 1);
+    if (ReadStatus() != std::make_pair(kReplyReject, kReplyReject)) failures++;
     t0.join();
     t1.join();
     g_test_params_hook = nullptr;
+    // Per-query counters in a long session: every accepted query's
+    // dot-product bytes are the same (m + 1 words each way), not a running
+    // total of the session.
+    {
+        rewind(stats0);
+        char line[1 << 14];
+        std::vector<long long> dot;
+        while (fgets(line, sizeof(line), stats0) != nullptr) {
+            const char *b = strstr(line, "\"bytes_dot\":");
+            const char *e = strstr(line, "\"e2e_ns\":");
+            if (b != nullptr && e != nullptr && atoll(e + 9) > 0 &&
+                strstr(line, "\"restarts\":0,") != nullptr &&
+                strstr(line, "\"failed\":0,") != nullptr)
+                dot.push_back(atoll(b + 12));
+        }
+        fclose(stats0);
+        bool same = dot.size() >= 3;
+        for (long long d : dot) same &= d == dot[0] && d > 0;
+        if (!same) failures++;
+        printf("per-query peer counters over %zu queries of one session: %s\n", dot.size(),
+            same ? "ok" : "FAIL");
+    }
     CHECK(ok0 && ok1);
     CHECK(failures == 0);
     printf(
-        "pir refusal rules (second batch, after reject, after restart failure, older qid), "
-        "restart charged to the budget, reply qids: %d failures -> %s\n",
+        "pir refusal rules (second batch, after reject, after restart failure, wrong size, older "
+        "qid), restart charged to the budget, user id bound, reply qids: %d failures -> %s\n",
         failures, failures == 0 && ok0 && ok1 ? "ok" : "FAIL");
     std::string cmd = "rm -rf " + dir;
     if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
@@ -2291,6 +2800,7 @@ int main(int argc, char **argv) {
     }
     if (!getenv("P2RAG_TIE_ONLY")) {
         if (!getenv("P2RAG_F4_ONLY")) {
+            TestTransportShim();
             TestGadget();
             TestCompositeKeyOrder();
             TestShuffle();

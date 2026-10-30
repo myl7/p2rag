@@ -60,6 +60,10 @@ inline int RegionThreads(size_t work_items, int max_threads) {
 
 void SleepUntilNs(int64_t deadline_ns);
 
+// Peak resident set size of this process so far (KiB; file-backed pages
+// such as mmapped corpus files included).
+int64_t PeakRssKb();
+
 std::string ReadFileBytes(const std::string &path, size_t max_bytes);
 void WriteFileBytes(const std::string &path, const void *buf, size_t len);
 

@@ -57,6 +57,9 @@ target_link_libraries(p2rag_server PRIVATE p2rag_core)
 add_executable(p2rag_user src/main_user.cpp)
 target_link_libraries(p2rag_user PRIVATE p2rag_core)
 
+add_executable(p2rag_probe src/main_probe.cpp)
+target_link_libraries(p2rag_probe PRIVATE p2rag_core)
+
 add_executable(p2rag_test src/tests.cpp)
 target_link_libraries(p2rag_test PRIVATE p2rag_core)
 

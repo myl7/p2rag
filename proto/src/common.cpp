@@ -3,6 +3,7 @@
 #include "common.h"
 
 #include <omp.h>
+#include <sys/resource.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -20,6 +21,12 @@ void SleepUntilNs(int64_t deadline_ns) {
     ts.tv_sec = deadline_ns / 1000000000ll;
     ts.tv_nsec = deadline_ns % 1000000000ll;
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+}
+
+int64_t PeakRssKb() {
+    rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+    return (int64_t)ru.ru_maxrss;
 }
 
 std::string ReadFileBytes(const std::string &path, size_t max_bytes) {

@@ -54,10 +54,15 @@ void TuneSocket(int fd) {
 
 void Transport::ShimWait(int phase, int64_t send_ts_ns, size_t len) {
     if (delay_ns_ <= 0 && bw_bps_ <= 0) return;
-    double framed = (double)(kHeaderLen + len);
-    int64_t extra_ns = delay_ns_;
-    if (bw_bps_ > 0) extra_ns += (int64_t)(framed / bw_bps_ * 1e9);
-    int64_t arrival = send_ts_ns + extra_ns;
+    const double framed = (double)(kHeaderLen + len);
+    // The send timestamp comes from the sender; one in the future (a
+    // client that lies) is clamped to now, so it cannot make this end sleep.
+    const int64_t recv_now = NowNs();
+    if (send_ts_ns > recv_now) send_ts_ns = recv_now;
+    int64_t tx_end = send_ts_ns > link_free_ns_ ? send_ts_ns : link_free_ns_;
+    if (bw_bps_ > 0) tx_end += (int64_t)(framed / bw_bps_ * 1e9);
+    link_free_ns_ = tx_end;
+    const int64_t arrival = tx_end + delay_ns_;
     int64_t now = NowNs();
     if (arrival > now) {
         SleepUntilNs(arrival);
@@ -68,6 +73,12 @@ void Transport::ShimWait(int phase, int64_t send_ts_ns, size_t len) {
 Transport::Transport(int fd, int64_t delay_ns, double bw_bps)
     : fd_(fd), delay_ns_(delay_ns), bw_bps_(bw_bps) {
     TuneSocket(fd_);
+}
+
+void Transport::Fail(const std::string &msg) {
+    if (throw_on_error_) throw TransportError(msg);
+    fprintf(stderr, "%s\n", msg.c_str());
+    exit(1);
 }
 
 Transport::~Transport() {
@@ -81,8 +92,7 @@ void Transport::SendAll(const void *buf, size_t len) {
         ssize_t n = send(fd_, p + done, len - done, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
-            fprintf(stderr, "send failed: %s\n", strerror(errno));
-            exit(1);
+            Fail(std::string("send failed: ") + strerror(errno));
         }
         done += (size_t)n;
     }
@@ -95,13 +105,9 @@ void Transport::RecvAll(void *buf, size_t len) {
         ssize_t n = recv(fd_, p + done, len - done, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
-            fprintf(stderr, "recv failed: %s\n", strerror(errno));
-            exit(1);
+            Fail(std::string("recv failed: ") + strerror(errno));
         }
-        if (n == 0) {
-            fprintf(stderr, "peer closed connection mid-message\n");
-            exit(1);
-        }
+        if (n == 0) Fail("peer closed connection mid-message");
         done += (size_t)n;
     }
 }
@@ -124,14 +130,12 @@ void Transport::Recv(int expect_phase, void *buf, size_t len) {
     uint8_t hdr[kHeaderLen];
     RecvAll(hdr, kHeaderLen);
     FrameHeader h = GetHeader(hdr);
-    if (h.phase != (uint8_t)expect_phase) {
-        fprintf(stderr, "transport desync: expected phase %d got %d\n", expect_phase, (int)h.phase);
-        exit(1);
-    }
-    if (h.len != (uint32_t)len) {
-        fprintf(stderr, "transport desync: expected len %zu got %u\n", len, h.len);
-        exit(1);
-    }
+    if (h.phase != (uint8_t)expect_phase)
+        Fail("transport desync: expected phase " + std::to_string(expect_phase) + " got " +
+            std::to_string((int)h.phase));
+    if (h.len != (uint32_t)len)
+        Fail("transport desync: expected len " + std::to_string(len) + " got " +
+            std::to_string(h.len));
     RecvAll(buf, len);
     counters_[expect_phase].bytes_recv += (int64_t)len;
     counters_[expect_phase].msgs_recv += 1;
@@ -141,12 +145,20 @@ void Transport::Recv(int expect_phase, void *buf, size_t len) {
 int Transport::RecvEither(
     int phase_a, void *buf_a, size_t len_a, int phase_b, void *buf_b, size_t cap_b, size_t *len_b) {
     uint8_t hdr[kHeaderLen];
-    RecvAll(hdr, kHeaderLen);
+    // A close before the first header byte ends the connection cleanly.
+    ssize_t first;
+    do {
+        first = recv(fd_, hdr, 1, 0);
+    } while (first < 0 && errno == EINTR);
+    if (first == 0) return kRecvClosed;
+    if (first < 0) Fail(std::string("recv failed: ") + strerror(errno));
+    RecvAll(hdr + 1, kHeaderLen - 1);
     FrameHeader h = GetHeader(hdr);
     if (h.phase == (uint8_t)phase_a && h.len == (uint32_t)len_a) {
         RecvAll(buf_a, len_a);
         counters_[phase_a].bytes_recv += (int64_t)len_a;
         counters_[phase_a].msgs_recv += 1;
+        ShimWait(phase_a, h.send_ts_ns, len_a);
         return phase_a;
     }
     if (h.phase == (uint8_t)phase_b && h.len <= (uint32_t)cap_b) {
@@ -154,6 +166,7 @@ int Transport::RecvEither(
         counters_[phase_b].bytes_recv += (int64_t)h.len;
         counters_[phase_b].msgs_recv += 1;
         *len_b = h.len;
+        ShimWait(phase_b, h.send_ts_ns, h.len);
         return phase_b;
     }
     fprintf(stderr, "transport desync: phase %d len %u not one of the expected messages\n",
@@ -188,9 +201,9 @@ void Transport::Exchange(int phase, const void *sbuf, size_t slen, void *rbuf, s
         int rc = poll(&pfd, 1, -1);
         if (rc < 0) {
             if (errno == EINTR) continue;
-            fprintf(stderr, "poll failed: %s\n", strerror(errno));
-            exit(1);
+            Fail(std::string("poll failed: ") + strerror(errno));
         }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) Fail("exchange: socket error");
         if (pfd.revents & POLLOUT) {
             const uint8_t *msgp;
             size_t msgn;
@@ -203,45 +216,37 @@ void Transport::Exchange(int phase, const void *sbuf, size_t slen, void *rbuf, s
                 if (msgn > (1u << 18)) msgn = 1u << 18;
             }
             ssize_t n = send(fd_, msgp, msgn, MSG_NOSIGNAL | MSG_DONTWAIT);
-            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                fprintf(stderr, "exchange send failed: %s\n", strerror(errno));
-                exit(1);
-            }
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                Fail(std::string("exchange send failed: ") + strerror(errno));
             if (n > 0) {
                 if (shdr_done < kHeaderLen) shdr_done += (size_t)n;
                 else sent += (size_t)n;
             }
         }
-        if (pfd.revents & POLLIN) {
+        if (pfd.revents & (POLLIN | POLLHUP)) {
             if (!phdr_ok) {
                 ssize_t n = recv(fd_, phdr + phdr_done, kHeaderLen - phdr_done, MSG_DONTWAIT);
-                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                    fprintf(stderr, "exchange recv failed: %s\n", strerror(errno));
-                    exit(1);
-                }
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                    Fail(std::string("exchange recv failed: ") + strerror(errno));
+                if (n == 0) Fail("exchange: peer closed the connection");
                 if (n > 0) {
                     phdr_done += (size_t)n;
                     if (phdr_done == kHeaderLen) {
                         ph = GetHeader(phdr);
-                        if (ph.phase != (uint8_t)phase) {
-                            fprintf(stderr, "transport desync: expected phase %d got %d\n", phase,
-                                (int)ph.phase);
-                            exit(1);
-                        }
-                        if (ph.len != (uint32_t)rlen) {
-                            fprintf(stderr, "transport desync: expected len %zu got %u\n", rlen,
-                                ph.len);
-                            exit(1);
-                        }
+                        if (ph.phase != (uint8_t)phase)
+                            Fail("transport desync: expected phase " + std::to_string(phase) +
+                                " got " + std::to_string((int)ph.phase));
+                        if (ph.len != (uint32_t)rlen)
+                            Fail("transport desync: expected len " + std::to_string(rlen) +
+                                " got " + std::to_string(ph.len));
                         phdr_ok = true;
                     }
                 }
             } else if (recvd < rlen) {
                 ssize_t n = recv(fd_, (uint8_t *)rbuf + recvd, rlen - recvd, MSG_DONTWAIT);
-                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                    fprintf(stderr, "exchange recv failed: %s\n", strerror(errno));
-                    exit(1);
-                }
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                    Fail(std::string("exchange recv failed: ") + strerror(errno));
+                if (n == 0) Fail("exchange: peer closed the connection");
                 if (n > 0) recvd += (size_t)n;
             }
         }
@@ -256,6 +261,24 @@ void Transport::Exchange(int phase, const void *sbuf, size_t slen, void *rbuf, s
 int64_t Transport::TotalWaitNs() const {
     int64_t t = 0;
     for (int i = 0; i < kNumPhases; i++) t += counters_[i].wait_ns;
+    return t;
+}
+
+int64_t Transport::TotalBytesSent() const {
+    int64_t t = 0;
+    for (int i = 0; i < kNumPhases; i++) t += counters_[i].bytes_sent;
+    return t;
+}
+
+int64_t Transport::TotalBytesRecv() const {
+    int64_t t = 0;
+    for (int i = 0; i < kNumPhases; i++) t += counters_[i].bytes_recv;
+    return t;
+}
+
+int64_t Transport::TotalRounds() const {
+    int64_t t = 0;
+    for (int i = 0; i < kNumPhases; i++) t += counters_[i].rounds;
     return t;
 }
 
@@ -279,14 +302,47 @@ int ListenOn(int port) {
     return fd;
 }
 
-int AcceptConn(int listen_fd) {
-    int fd = accept(listen_fd, nullptr, nullptr);
-    if (fd < 0) {
-        fprintf(stderr, "accept failed: %s\n", strerror(errno));
-        exit(1);
+int AcceptOnce(int listen_fd) {
+    const int fd = accept(listen_fd, nullptr, nullptr);
+    if (fd >= 0) {
+        TuneSocket(fd);
+        return fd;
     }
-    TuneSocket(fd);
-    return fd;
+    switch (errno) {
+        case EINTR:
+        case ECONNABORTED:
+        case EPROTO:
+        case EAGAIN: return -1;
+        case EMFILE:
+        case ENFILE:
+        case ENOBUFS:
+        case ENOMEM:
+            // Out of descriptors or memory: back off briefly; a connection
+            // that closes meanwhile frees a descriptor.
+            fprintf(stderr, "accept: %s, backing off\n", strerror(errno));
+            usleep(100 * 1000);
+            return -1;
+        default:
+            // The listen socket itself is unusable (EBADF, EINVAL, ENOTSOCK,
+            // EOPNOTSUPP, EFAULT, ...).
+            fprintf(stderr, "accept failed: %s\n", strerror(errno));
+            exit(1);
+    }
+}
+
+int AcceptConn(int listen_fd) {
+    for (;;) {
+        const int fd = AcceptOnce(listen_fd);
+        if (fd >= 0) return fd;
+    }
+}
+
+void SetIoTimeout(int fd, int seconds) {
+    timeval tv;
+    tv.tv_sec = seconds;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 int ConnectRetry(const std::string &host, int port, int retries, int retry_sleep_ms) {

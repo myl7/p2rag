@@ -22,8 +22,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <deque>
 #include <map>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "dealer.h"
@@ -74,44 +77,71 @@ struct ServerState {
     // c_u + k <= budget.
     bool BudgetAllows(uint64_t user_id, uint32_t k) const;
     void Charge(uint64_t user_id, uint32_t k);
+    // qid high-water mark: every qid below `mark` may have been used. The
+    // mark is kept durably in mark_path (empty: not persisted), raised in
+    // blocks of kQidReserveBlock before the frame of a qid at or above it
+    // is sent, so a restarted server starts at the mark and never serves a
+    // used qid again, also not from regenerated material.
+    std::string mark_path;
+    uint32_t mark = 0;
+    // Persists a mark above qid if needed; false if the write failed.
+    bool ReserveQid(uint32_t qid);
 };
+constexpr uint32_t kQidReserveBlock = 1024;
+// Reads a mark file (decimal text); a missing file reads as 0. False on a
+// malformed file.
+bool LoadQidMark(const std::string &path, uint32_t *mark);
+// Writes the mark durably: temporary file, fsync, rename, fsync of the
+// directory.
+bool StoreQidMark(const std::string &path, uint32_t mark);
 
-// The public checks of one query, exchanged by the two servers in one
-// fixed-length frame right after reading the user's request and before
-// any profile-dependent step. Both accept iff the two frames agree on
-// (user_id, qid, k), both request halves are ok and both material and
-// budget bits are set; the qid in the frame catches a sequence desync
-// between the servers.
+// The public checks of one query, sent by each server to the other in one
+// fixed-length frame right after it took the request half and before any
+// profile-dependent step. Both accept iff the two frames agree on
+// (user_id, qid, k, attempts), both request halves are ok and both
+// material and budget bits are set; the qid in the frame catches a
+// sequence desync between the servers and the attempt count A a
+// configuration mismatch.
 //
 // Pairing: the servers handle one request at a time. S0 names in its
-// frame the user id of its pending request half; S1 must hold that
-// user's next half. Each server serves one user connection at a time, so
-// S1's pending half is the next half of the only connected user, and a
-// different user id in the two frames rejects the request on both sides.
+// frame the user of the earliest pending request half it holds and sends
+// it first; S1 takes that user's next half (waiting for it if needed) and
+// answers with its own frame, so the two halves always come from the same
+// user. A user is a connection: its first request binds the user id, a
+// later request with another id is ill-formed, and a second open
+// connection claiming a bound id is refused.
 enum HalfStatus : uint8_t {
     kHalfOk = 0,
     kHalfUnparsable = 1,  // the frame was not a request at all
     kHalfIllFormed = 2,   // a request frame, but k is not in the table for N
+                          // or it names another user id than its connection
 };
 struct PublicCheck {
     uint64_t user_id = 0;
     uint32_t qid = 0, k = 0;
+    uint32_t attempts = 0;  // the attempt budget A of this server
     HalfStatus half = kHalfUnparsable;
     bool material = false;  // material for this qid and k's class available
     bool budget = false;    // c_u + k <= budget
 };
 constexpr size_t kPublicCheckBytes = 24;
-bool ExchangePublicCheck(Transport &peer, const PublicCheck &mine);
+void PackPublicCheck(const PublicCheck &c, uint8_t out[kPublicCheckBytes]);
+// The joint decision over both frames (identical on both servers).
+bool PublicChecksPass(const uint8_t a[kPublicCheckBytes], const uint8_t b[kPublicCheckBytes]);
 
 struct QueryStats {
     int64_t e2e_ns = 0;
     int64_t dot_wall_ns = 0, shuffle_wall_ns = 0, level_wall_ns[3] = {0, 0, 0}, final_wall_ns = 0;
     int64_t dot_wait_ns = 0, shuffle_wait_ns = 0, level_wait_ns[3] = {0, 0, 0}, final_wait_ns = 0;
     int restarts = 0;
-    int rejected = 0;        // rejections (public checks or the validity gate)
-    int check_rejected = 0;  // of which at the public checks
-    int failed = 0;          // every attempt restarted (kReplyFail sent)
-    uint32_t k = 0;          // the request's k (set by the serving loop)
+    int rejected = 0;         // rejections (public checks or the validity gate)
+    int check_rejected = 0;   // of which at the public checks
+    int failed = 0;           // every attempt restarted (kReplyFail sent)
+    uint32_t k = 0;           // the request's k (set by the serving loop)
+    uint32_t qid = 0;         // the request's qid (set by the serving loop)
+    int64_t peak_rss_kb = 0;  // process peak RSS when the row is written
+    // Request half read -> public checks decided, and -> reply sent.
+    int64_t wait_check_ns = 0, serve_ns = 0;
     // PIR batch (filled when the connection's batch was answered).
     int64_t pir_answer_ns = 0;
     int64_t pir_req_bytes = 0, pir_ans_bytes = 0;
@@ -182,42 +212,126 @@ QueryStatus RunQueryAttempt(int party, const QueryParams &qp, const uint64_t *E,
 enum class ServeResult {
     kServed,      // reply sent (payload, reject or failure); continue serving
     kUserClosed,  // unparseable user frame: this user connection is closed
+    kUserLeft,    // the user closed its connection
     kFatal,       // local error (material I/O); the server stops
 };
 
 // Sends the user the reply header (status, qid).
 void SendReplyHeader(Transport &user, uint8_t status, uint32_t qid);
 
-// Serves one query on an established user connection: reads the request,
-// takes the next qid from state, exchanges the public checks with the
-// peer, resolves the profile from the request's k, runs attempts until the
-// query completes, is rejected or restart-exhausts, and sends the user the
-// reply. Every outcome leaves the connection in sync for the next query.
-// *qid_out (optional) receives the qid the request was served under.
-ServeResult ServeUserQuery(int party, const CorpusShares &corpus, const uint64_t *K,
-    const std::string &qdir, uint32_t attempts, Transport &user, Transport &peer,
-    ServerState &state, QueryStats *st_out, uint32_t *qid_out = nullptr);
+// A server's serving loop over all its user connections. Every incoming
+// message is a query request half or a PIR request. Request halves queue
+// per connection in arrival order; S0 serves the earliest one it holds,
+// S1 the next half of the user S0's frame names (see PublicCheck). After
+// the frame exchange the qid is consumed and its material retired: each
+// attempt file q<qid>a<att>.bin is renamed to .used (and deleted when the
+// query ends), so no file is served twice, also not by a restarted
+// server. An accepted query runs its attempts and replies; every outcome
+// leaves the connection in sync for the next request.
+//
+// A PIR request is answered only when it names the most recent query on
+// its connection, that query was accepted and did not fail, and no batch
+// was answered for it yet; anything else (a second batch, a batch after a
+// reject or a failure, a batch for an older qid, a batch of the wrong
+// size) is refused with a status byte and the connection stays in sync.
+// pir may be null (every batch is refused).
+//
+// Connection ends: a user that closes its connection, or whose
+// connection fails mid-frame (or stalls in a frame for 30 s), loses only
+// that connection; if halves were pending there, one unparsable half
+// takes their place (see CloseConn). When S0 names a user of whom S1 has
+// no half within the pair timeout, S1 answers with an unparsable half;
+// both reject, consume the qid and close the user's connections. An unparsable
+// frame on a bound connection is paired like a request; both servers then
+// reply reject with the qid and close that user's connection. An
+// unparsable first frame (no user id yet) gets a reject naming the next
+// qid, which is not consumed, and the connection is closed.
+class ServerSession {
+public:
+    ServerSession(int party, const CorpusShares &corpus, const uint64_t *K, const std::string &qdir,
+        uint32_t attempts, PirService *pir, Transport &peer, ServerState &state, FILE *statsf);
+    ~ServerSession();
+    ServerSession(const ServerSession &) = delete;
+    ServerSession &operator=(const ServerSession &) = delete;
 
-// The same serving core for an already-read request buffer (used by
-// ServeConnection, which reads query and PIR messages off one connection).
-// qdir is this server's own material directory (q<qid>a<attempt>.bin).
-ServeResult ServeQueryFromReq(int party, const CorpusShares &corpus, const uint64_t *K,
-    const std::string &qdir, uint32_t attempts, const uint8_t req[kUserRequestBytes],
-    Transport &user, Transport &peer, ServerState &state, QueryStats *st_out,
-    uint32_t *qid_out = nullptr);
+    // Adds an established user connection (deleted with the session when
+    // own). The transport is switched to throwing mode.
+    void AddUser(Transport *t, bool own);
+    // Accepts further user connections on listen_fd (with this shim).
+    void SetListener(int listen_fd, int64_t delay_ns, double bw_bps);
+    // S1 only: how long to wait for the half of the user S0's frame names
+    // before answering it as unparsable (default 5000 ms).
+    void SetPairTimeoutMs(int ms) {
+        pair_timeout_ms_ = ms;
+    }
+    // Serves until state.handled reaches nq and every PIR story is closed,
+    // or until no user connection is left and there is no listener.
+    // kFatal on a local error (material I/O).
+    ServeResult Serve(uint32_t nq);
 
-// Serves one user connection until state.handled reaches nq: every
-// request is followed (after an accepted query) by its PIR batch. Every
-// incoming message is either a query request or a PIR request; a PIR
-// request is answered only when it names the most recent query on this
-// connection, that query was accepted and did not fail, and no batch was
-// answered for it yet - anything else (a second batch, a batch after a
-// reject or a failure, a batch for an older qid, a batch before any query)
-// is refused with a status byte and the connection stays in sync. pir may be null
-// (no batch is awaited and every batch is refused). A frame that is neither message ends
-// this user connection with kUserClosed after the peer got this qid's
-// public-check frame (bits 0); the server keeps running and the caller
-// may accept the next user connection.
+    size_t open_connections() const;
+    uint32_t closed_unparsable() const {
+        return closed_unparsable_;
+    }
+    uint32_t closed_left() const {
+        return closed_left_;
+    }
+
+private:
+    struct Half;
+    struct Conn;
+    void FlushRow(Conn &c);
+    // Closes c. A one-sided close (the user left or its socket failed) of a
+    // bound connection that still holds request halves replaces them by
+    // one unparsable half, so the pairing with the peer's halves of that
+    // user ends in a joint reject instead of a drift. paired: the close
+    // both servers make after an unparsable half; nothing is kept.
+    void CloseConn(Conn &c, bool unparsable, bool paired = false);
+    // After a paired reject: replies reject (with qid) on every other open
+    // connection of the user and closes all of them, dropping their halves.
+    void PurgeUser(uint64_t user_id, uint32_t qid, Conn *skip);
+    // S1: S0 named a user with no half here within the pair timeout.
+    ServeResult ServeNoHalf(const uint8_t peer_frame[kPublicCheckBytes]);
+    // Renames this qid's attempt files to .used; false if a file could be
+    // neither renamed nor deleted.
+    bool RetireMaterial(uint32_t qid);
+    void UnlinkUsedAsync(uint32_t qid);
+    bool Reply(Conn &c, uint8_t status, uint32_t qid);
+    void ReadOne(Conn &c);
+    void HandlePir(Conn &c, size_t pir_len);
+    Conn *BoundWithPending(uint64_t user_id);
+    Conn *EarliestPending();
+    // Polls the listener and the readable user connections (and the peer
+    // when with_peer) and handles what arrived; returns whether the peer
+    // is readable.
+    bool PollUsers(bool with_peer, int timeout_ms);
+    ServeResult ServeHalf(Conn &c, const uint8_t *peer_frame);
+    void JoinReaper();
+
+    int party_;
+    const CorpusShares &corpus_;
+    const uint64_t *K_;
+    std::string qdir_;
+    uint32_t attempts_;
+    PirService *pir_;
+    Transport &peer_;
+    ServerState &state_;
+    FILE *statsf_;
+    std::vector<uint8_t> pir_buf_;
+    std::vector<std::unique_ptr<Conn>> conns_;
+    int listen_fd_ = -1;
+    int64_t delay_ns_ = 0;
+    double bw_bps_ = 0;
+    uint64_t next_seq_ = 0;
+    uint32_t closed_unparsable_ = 0, closed_left_ = 0;
+    int pair_timeout_ms_ = 5000;
+    std::thread reaper_;  // deletes the last query's used material files
+};
+
+// One session over one established user connection (tests): serves nq
+// requests on it. Returns kUserClosed when the connection was closed after
+// an unparsable frame, kUserLeft when the user closed it, else the
+// session's result.
 ServeResult ServeConnection(int party, const CorpusShares &corpus, const uint64_t *K,
     const std::string &qdir, uint32_t nq, uint32_t attempts, PirService *pir, Transport &user,
     Transport &peer, ServerState &state, FILE *statsf);

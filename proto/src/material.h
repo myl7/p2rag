@@ -129,6 +129,9 @@ public:
     MaterialFile &operator=(const MaterialFile &) = delete;
 
     bool LoadFile(const std::string &path);  // false if missing
+    // LoadFile plus a header check: the file must name exactly this qid,
+    // attempt and party (a renamed or copied file is refused).
+    bool LoadFileFor(const std::string &path, uint32_t qid, uint32_t attempt, int party);
     // The material's own parameters. k is the class-representative k the
     // dealer generated for (layout and pools do not depend on k); the
     // request's k must lie in the material's class, which the caller
@@ -217,7 +220,7 @@ private:
     size_t map_len_ = 0;
     int fd_ = -1;
     QueryParams p_{};
-    uint32_t kmin_ = 0, kmax_ = 0, qid_ = 0, attempt_ = 0;
+    uint32_t kmin_ = 0, kmax_ = 0, qid_ = 0, attempt_ = 0, party_ = 0;
     MaterialLayout lay_{};
     MaterialCounts c_{};
     size_t used_bytes_ = 0;
