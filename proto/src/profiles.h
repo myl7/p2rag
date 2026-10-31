@@ -33,6 +33,15 @@ struct SelProfileEntry {
     int rounds;
 };
 
+// Replaces the compiled table with the rows of a text file (one row per
+// line: N kmin kmax type0 type1 type2 m0 m1 m2 cap0 cap1 cap2 eps z
+// prov_keys restart_sim rounds; '#' starts a comment). Used for the
+// ablation baselines; the dealer and both servers must load the same file.
+// Exits loudly on a malformed file.
+void LoadProfileFile(const char *path);
+// Restores the compiled table (tests).
+void ResetProfileFile();
+
 size_t SelProfileCount();
 const SelProfileEntry *SelProfiles();
 // Matching row, or nullptr when the table has no entry for (N, k).

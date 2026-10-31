@@ -768,8 +768,12 @@ class Deployment:
     single-host runs). setup0/setup1 are the setup roots on h0/h1."""
 
     def __init__(self, tag, N, threads, attempts, h0, h1, setup0, setup1,
-                 bind0, bind1, bind_user, net="none", rawdir=None):
+                 bind0, bind1, bind_user, net="none", rawdir=None,
+                 profile_file=""):
         self.tag, self.N, self.threads, self.attempts = tag, N, threads, attempts
+        # Ablation: an alternative profile table for the dealer and both
+        # servers ("" = the compiled table).
+        self.pf = f" --profile-file {profile_file}" if profile_file else ""
         self.h0, self.h1, self.setup0, self.setup1 = h0, h1, setup0, setup1
         self.bind0, self.bind1, self.bind_user = bind0, bind1, bind_user
         self.net = net
@@ -818,7 +822,7 @@ class Deployment:
                                            (1, self.h1, self.setup1)))
         common = (f"--N {self.N} --queries 1000000000 --threads "
                   f"{self.threads} --attempts {self.attempts} "
-                  f"--qid-start {self.qid} {self._shim()}")
+                  f"--qid-start {self.qid} {self._shim()}{self.pf}")
         cmd0 = (f"{self.bind0} {self.h0.bin}/p2rag_server --party 0 "
                 f"--public {self.setup0}/public.bin --share-dir "
                 f"{self.setup0}/s0 --qdir {self.mat[0]}/s0 "
@@ -893,7 +897,7 @@ class Deployment:
             cmd = (f"OMP_NUM_THREADS={os.environ.get('P2RAG_DEALER_THREADS', '32')} /usr/bin/time -f 'TIME %e %M' "
                    f"{h.bin}/p2rag_dealer material --dir {setup} --out {mat} "
                    f"--N {self.N} --k {k} --queries 1 --attempts "
-                   f"{self.attempts} --qid-start {qid} --seed {seed}")
+                   f"{self.attempts} --qid-start {qid} --seed {seed}{self.pf}")
             r = h.run(cmd)
             m = re.search(r"TIME ([\d.]+) (\d+)", r.stderr)
             if r.returncode != 0 or m is None:
@@ -1420,6 +1424,9 @@ def f6_main(args, git):
     if args.stage == "tput":
         f6_throughput(args, git)
         return
+    if args.stage == "abl":
+        f6_ablation(args, git)
+        return
     if args.stage == "net" and "," in args.net:
         for net in args.net.split(","):
             args.net = net
@@ -1494,6 +1501,52 @@ def f6_main(args, git):
                 d.stop()
 
 
+ABL_RESULTS = os.path.join(ROOT, "results", "ablation")
+
+
+def f6_ablation(args, git):
+    """Profile ablation: the retrieval profile (compiled table) against the
+    general-rank baseline tables proto/profiles/baseline_<name>.txt, on the
+    method of lat36 (one deployment per (N, profile), 2 warm-up and 20
+    measured verified queries per k, the bench lock held per (N, profile)).
+    Point tag abl_<profile>_N<N>_k<k>_t<threads>_L<L>."""
+    out = F6Csv(args.csv, results=ABL_RESULTS)
+    onetime = F6Csv("onetime.csv", F6_ONETIME_FIELDS, results=ABL_RESULTS)
+    out.prune_incomplete(args.measured, [x for x in args.drop.split(",") if x])
+    done = out.done_points(args.measured)
+    local = Host()
+    rawdir = os.path.join(ABL_RESULTS, "raw")
+    ks = [int(x) for x in args.ks.split(",")]
+    for N in [int(x) for x in args.ns.split(",")]:
+        for prof in [x for x in args.profiles.split(",") if x]:
+            pf = "" if prof == "retrieval" else os.path.join(
+                ROOT, "proto", "profiles", f"baseline_{prof}.txt")
+            if pf and not os.path.exists(pf):
+                raise SystemExit(f"no profile table {pf}")
+            pts = [(f"abl_{prof}_N{N}_k{k}_t{args.threads}_L{args.L}", k)
+                   for k in f6_ks(N, ks)]
+            pts = [(p, k) for p, k in pts if p not in done]
+            if not pts:
+                print(f"N={N} {prof}: all points done")
+                continue
+            wait_host()
+            setup = f6_setup(N, onetime, args.L)
+            d = Deployment(f"t{args.threads}_N{N}_{prof}_L{args.L}", N,
+                           args.threads, args.attempts, local, local, setup,
+                           setup, S0_BIND, S1_BIND, USER_BIND, rawdir=rawdir,
+                           profile_file=pf)
+            try:
+                d.start()
+                f6_record_startup(onetime, d, note=f"abl {prof}")
+                with BenchLock(local):
+                    for p, k in pts:
+                        run_f6_point(out, [d], p, k, git, None,
+                                     n_warm=args.warmup, n_meas=args.measured,
+                                     mat_budget_gb=args.mat_budget_gb)
+            finally:
+                d.stop()
+
+
 def main():
     global CSV_FILE
     ap = argparse.ArgumentParser()
@@ -1525,6 +1578,8 @@ def main():
                     help="f6: points whose rows are deleted and rerun")
     ap.add_argument("--tput-queries", type=int, default=100)
     ap.add_argument("--mat-budget-gb", type=float, default=120)
+    ap.add_argument("--profiles", default="retrieval,gr_p2",
+                    help="f6 abl: retrieval and baseline_<name>.txt tables")
     args = ap.parse_args()
     if args.kind == "f6":
         f6_main(args, git_hash())

@@ -40,6 +40,10 @@ int main(int argc, char **argv) {
     std::string qdir = ArgStr(argc, argv, "--qdir", share_dir);
     uint32_t N = (uint32_t)ArgInt(argc, argv, "--N", 0);
     uint32_t nq = (uint32_t)ArgInt(argc, argv, "--queries", 1);
+    // Ablation only: an alternative selection-profile table (the dealer must
+    // load the same file).
+    const std::string profile_file = ArgStr(argc, argv, "--profile-file", "");
+    if (!profile_file.empty()) LoadProfileFile(profile_file.c_str());
     int peer_port = (int)ArgInt(argc, argv, "--peer-port", 0);
     int user_port = (int)ArgInt(argc, argv, "--user-port", 0);
     std::string peer_host = ArgStr(argc, argv, "--peer-host", "");

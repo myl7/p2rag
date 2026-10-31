@@ -697,6 +697,51 @@ bool RunE2e(const E2eCtx &ctx, uint32_t N, uint32_t k,
 }
 
 // Per-(qid, attempt) material derivation.
+// Alternative profile table (--profile-file): rows load, replace the
+// compiled table, and run end to end with the general-rank level shapes of
+// the ablation baselines (P2-P2-F and F-F-F); the reset restores the table.
+// Reuses the N = 512 setup of TestE2e in g_tmpdir.
+void TestProfileFile() {
+    const uint32_t N = 512;
+    const std::string path = g_tmpdir + "/profile_file.txt";
+    {
+        FILE *f = fopen(path.c_str(), "w");
+        fprintf(f, "# test table\n");
+        fprintf(f, "512 1 8 1 1 2 64 32 8 200 60 40 0.003 3 12345 0.01 14\n");
+        fprintf(f, "  512 9 16 2 2 2 4 8 8 400 200 60 0.003 3 777 0.02 10\n");
+        fclose(f);
+    }
+    const SelProfileEntry *orig = FindProfile(N, 1);
+    const int orig_type0 = orig->type[0];
+    LoadProfileFile(path.c_str());
+    CHECK(SelProfileCount() == 2);
+    const SelProfileEntry *a = FindProfile(N, 8), *b = FindProfile(N, 9);
+    CHECK(a != nullptr && b != nullptr && a != b);
+    CHECK(FindProfile(N, 17) == nullptr);
+    CHECK(a->type[0] == kLvlP2 && a->m[1] == 32 && a->caps[2] == 40 && a->prov_keys == 12345);
+    CHECK(b->type[2] == kLvlF && b->caps[0] == 400 && b->rounds == 10 && b->restart_sim == 0.02);
+    E2eCtx ctx;
+    ctx.setup_dir = g_tmpdir;
+    ctx.meta = LoadPublicMeta(PublicMetaPath(ctx.setup_dir));
+    uint8_t qseed[16] = {9, 1, 9, 1};
+    bool ok = true;
+    uint32_t qid = 50000;
+    for (uint32_t k : {1u, 8u, 9u, 16u}) {
+        QueryParams qp = QueryParams::FromProfile(N, k);
+        CHECK(qp.lvl_type[0] == (k <= 8 ? kLvlP2 : kLvlF));
+        int restarts = 0;
+        bool r = RunE2e(ctx, N, k, {qp, qp, qp, qp}, qid++, qseed, &restarts);
+        ok = ok && r;
+        printf("e2e profile file N=%u k=%2u %s: %s (restarts %d)\n", N, k,
+            k <= 8 ? "P2-P2-F" : "F-F-F", r ? "ok" : "FAIL", restarts);
+    }
+    CHECK(ok);
+    ResetProfileFile();
+    CHECK(FindProfile(N, 1) == orig && FindProfile(N, 1)->type[0] == orig_type0);
+    CHECK(FindProfile(N, 9) != nullptr && FindProfile(N, 9)->type[0] == orig_type0);
+    printf("profile file: loaded, ran, reset: %s\n", ok ? "ok" : "FAIL");
+}
+
 void TestSeedDomains() {
     char tmpl[] = "/dev/shm/p2rag-impl-test-XXXXXX";
     std::string dir = mkdtemp(tmpl);
@@ -2812,6 +2857,7 @@ int main(int argc, char **argv) {
             TestDealerSecrets();
             TestRandPermUniform();
             TestE2e();
+            TestProfileFile();
             TestValidityGate();
             TestPlaintextAttack();
             TestServeE2E();

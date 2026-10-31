@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
             "       p2rag_dealer import --dir D --emb F --docs F --L bytes "
             "[--truncate] [--seed hex32|auto]\n"
             "       p2rag_dealer material --dir D [--out O] --N N --k K [--queries Q] "
-            "[--attempts A] [--qid-start S] [--seed hex32|auto]\n"
+            "[--attempts A] [--qid-start S] [--seed hex32|auto] [--profile-file F]\n"
             "setup/import write D/public.bin (public parameters), D/s0 and D/s1 (each\n"
             "server's own files) and D/dealer (dealer-private: seeds, X.bin,\n"
             "owner_map.jsonl; never given to a server). --L must be a multiple of 16.\n"
@@ -42,6 +42,10 @@ int main(int argc, char **argv) {
     }
     uint8_t seed[16];
     ArgSeed16(argc, argv, "--seed", seed);
+    // Ablation only: an alternative selection-profile table (both servers
+    // must load the same file).
+    const std::string profile_file = ArgStr(argc, argv, "--profile-file", "");
+    if (!profile_file.empty()) LoadProfileFile(profile_file.c_str());
     if (strcmp(argv[1], "setup") == 0) {
         std::string dir = ArgStr(argc, argv, "--dir", "");
         uint32_t N = (uint32_t)ArgInt(argc, argv, "--N", 0);
