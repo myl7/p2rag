@@ -14,6 +14,20 @@ namespace p2rag {
 #include "profiles.inc"
 
 namespace {
+// The final stage indexes its F(F-1)/2 pair keys with u32 (query.cpp), so
+// every row must keep that count below 2^32 (F <= 92681).
+constexpr bool FinalPairsFit(uint32_t F) {
+    return (uint64_t)F * (F - 1) / 2 <= UINT32_MAX;
+}
+constexpr bool AllFinalPairsFit() {
+    for (const SelProfileEntry &e : kSelProfiles)
+        if (!FinalPairsFit(e.caps[2])) return false;
+    return true;
+}
+static_assert(AllFinalPairsFit(), "a profile's final capacity overflows the u32 pair index");
+}  // namespace
+
+namespace {
 std::vector<SelProfileEntry> g_file_rows;
 bool g_use_file = false;
 }  // namespace
@@ -41,6 +55,7 @@ void LoadProfileFile(const char *path) {
         bool ok = n == 17 && e.N > 0 && e.kmin >= 1 && e.kmin <= e.kmax;
         for (int l = 0; l < 3 && ok; l++)
             ok = e.type[l] >= kLvlP1 && e.type[l] <= kLvlF && e.m[l] >= 2 && e.caps[l] >= 1;
+        ok = ok && FinalPairsFit(e.caps[2]);
         if (!ok) {
             fprintf(stderr, "profile file %s: malformed line %d\n", path, lineno);
             exit(1);

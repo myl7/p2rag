@@ -130,26 +130,37 @@ void AccumRanks(int party, uint32_t M, const uint32_t *carr, uint32_t *rshare) {
     }
 }
 
-// P(Bin(n, p) >= t), mirroring the simulator's binom_tail.
-double BinomTail(int64_t n, double p, int64_t t) {
-    if (t <= 0) return 1.0;
-    if (n <= 0 || p <= 0) return 0.0;
-    double q = 1.0 - p;
-    double term = std::pow(q, (double)n), s = 0.0;
-    for (int64_t i = 0; i < std::min(t, n + 1); i++) {
-        s += term;
-        term *= (double)(n - i) / (i + 1) * p / q;
-    }
-    return std::max(0.0, 1.0 - s);
-}
-
 // Smallest sample rank t >= 1 with P(Bin(kk - 1, m / n) >= t) <= eps,
-// capped at m (public function of the profile constants, kk and n).
+// capped at m (public function of the profile constants, kk and n). It
+// mirrors the simulator's onesided_t: one pass over the partial sums of
+// the binomial pmf, so the tail for t is 1 minus the sum of the first t
+// terms of the recurrence term_{i+1} = term_i (n - i) / (i + 1) p / q.
+// When q^(kk - 1) would underflow (an expected sample count above about
+// 700, only at large k), the terms run in the log domain; the plain path
+// is unchanged.
 uint32_t OneSidedT(uint32_t kk, uint32_t m, uint32_t n, double eps) {
-    double p = (double)m / n;
-    uint32_t t = 1;
-    while (BinomTail((int64_t)kk - 1, p, (int64_t)t) > eps && t < m) t++;
-    return t;
+    const double p = (double)m / n;
+    const int64_t nn = (int64_t)kk - 1;
+    if (nn <= 0) return 1;
+    const double q = 1.0 - p;
+    const bool logp = (double)nn * std::log(q) < -700.0;
+    double term = 0, lt = 0;
+    if (logp) lt = (double)nn * std::log(q);
+    else term = std::pow(q, (double)nn);
+    double s = 0.0;
+    int64_t i = 0;
+    for (uint32_t t = 1;; t++) {
+        for (; i < std::min<int64_t>(t, nn + 1); i++) {
+            if (logp) {
+                s += std::exp(lt);
+                lt = nn - i > 0 ? lt + std::log((double)(nn - i) / (i + 1) * p / q) : -INFINITY;
+            } else {
+                s += term;
+                term *= (double)(nn - i) / (i + 1) * p / q;
+            }
+        }
+        if (!(std::max(0.0, 1.0 - s) > eps && t < m)) return t;
+    }
 }
 
 // P2 bracket ranks th (high pivot) and tl (low pivot); public and
@@ -204,6 +215,10 @@ void CompactOpen(Transport &peer, int phase, const uint64_t *raw, const uint32_t
 void EvalPairsForTest(
     int party, int in_bits, size_t n, const uint64_t *xhat, const uint8_t *keys, uint32_t *out) {
     EvalPairs(party, in_bits, n, xhat, keys, nullptr, out);
+}
+
+uint32_t OneSidedTForTest(uint32_t kk, uint32_t m, uint32_t n, double eps) {
+    return OneSidedT(kk, m, n, eps);
 }
 
 void PublicInputHash(uint32_t qid, uint32_t attempt, uint32_t N, uint32_t k, uint32_t m,
@@ -882,9 +897,10 @@ bool MaterialServes(
         memcmp(mat.params().caps, qp.caps, sizeof(qp.caps)) == 0;
 }
 
-// PIR request cap: the largest class is 1632 buckets of <= 20-bit domains
-// (keys <= 672 B each), about 1 MB; the true length comes from the frame
-// header.
+// PIR request buffer: at least 2 MiB (the classes k <= 1024 need about
+// 1 MB: 1632 buckets of <= 20-bit domains, keys <= 672 B each), or the
+// largest request of the service's layouts when that is more (the large-k
+// classes); the true length comes from the frame header.
 constexpr size_t kPirCap = 2u << 20;
 
 }  // namespace
@@ -929,7 +945,7 @@ ServerSession::ServerSession(int party, const CorpusShares &corpus, const uint64
       peer_(peer),
       state_(state),
       statsf_(statsf),
-      pir_buf_(kPirCap) {}
+      pir_buf_(std::max(kPirCap, pir != nullptr ? pir->max_request_bytes() : 0)) {}
 
 void ServerSession::JoinReaper() {
     if (reaper_.joinable()) reaper_.join();

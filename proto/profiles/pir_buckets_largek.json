@@ -1,0 +1,10 @@
+[
+ {"kmin": 1025, "kmax": 2048, "buckets": 3226},
+ {"kmin": 2049, "kmax": 4096, "buckets": 6424},
+ {"kmin": 4097, "kmax": 8192, "buckets": 12822},
+ {"kmin": 8193, "kmax": 16384, "buckets": 25617},
+ {"kmin": 16385, "kmax": 32768, "buckets": 51207},
+ {"kmin": 32769, "kmax": 65536, "buckets": 102389},
+ {"kmin": 65537, "kmax": 131072, "buckets": 204753},
+ {"kmin": 131073, "kmax": 262144, "buckets": 409481}
+]

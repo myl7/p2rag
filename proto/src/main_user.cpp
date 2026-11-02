@@ -339,11 +339,13 @@ int main(int argc, char **argv) {
             OsRandom(pseed, sizeof(pseed));
             pir_ok = PirFetch(qid, N, meta.doc_len, meta.pir_salt, pseed, pr, t0, t1, &docs,
                 &unplaced, &ptim, &pir_refused);
-            for (uint32_t i = 0; i < docs.size(); i++)
-                printf("  doc %u: id='%s' text[%zu]=%s...\n", i, docs[i].id.c_str(),
-                    docs[i].text.size(), docs[i].text.substr(0, 24).c_str());
         }
         const int64_t ts_done = NowNs();
+        // The per-document lines are printed outside the timed region (at
+        // large k they are tens of MB).
+        for (uint32_t i = 0; i < docs.size(); i++)
+            printf("  doc %u: id='%s' text[%zu]=%s...\n", i, docs[i].id.c_str(),
+                docs[i].text.size(), docs[i].text.substr(0, 24).c_str());
         const int64_t rss_kb = PeakRssKb();
         const PhaseCounters q1 = t0.Get(kPhUser), r1 = t0.Get(kPhPir);
         // Correctness checks, outside the timed region.

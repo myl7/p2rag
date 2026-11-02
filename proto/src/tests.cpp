@@ -529,8 +529,14 @@ void TestProfiles() {
             CHECK(!same || e.kmax < f.kmin || f.kmax < e.kmin);
         }
         CHECK(e.kmin >= 1 && e.kmax <= e.N);
-        CHECK(e.kmax <= (e.N / 32 > 1024 ? 1024 : e.N / 32));
+        // Small-k classes stay within min(1024, N/32); the large-k classes
+        // are doubling classes (2^j + 1, 2^(j+1)) up to N/4.
+        if (e.kmax <= 1024) CHECK(e.kmax <= (e.N / 32 > 1024 ? 1024 : e.N / 32));
+        else CHECK(e.kmax <= e.N / 4 && (e.kmax & (e.kmax - 1)) == 0 && e.kmin == e.kmax / 2 + 1);
         CHECK(e.caps[0] <= e.N);
+        // Each level's input capacity holds its sample (the dealer refuses
+        // a row that breaks this).
+        CHECK(e.caps[0] >= e.m[1] && e.caps[1] >= e.m[2]);
     }
     CHECK(FindProfile(512, 1) != nullptr);
     CHECK(FindProfile(512, 16) != nullptr);
@@ -541,6 +547,24 @@ void TestProfiles() {
         QueryParams p = QueryParams::FromProfile(e.N, e.kmin);
         // Provisioned key count matches the simulator's prov_keys per row.
         CHECK(MaterialCounts::For(p).selection_keys() == e.prov_keys);
+    }
+    // Every k of 1..N/4 has a row at N = 2^20 (no gaps up to the large-k
+    // range), and its PIR class exists.
+    for (uint32_t k = 1; k <= (1u << 18); k = k < 64 ? k + 1 : k + 61) {
+        CHECK(FindProfile(1u << 20, k) != nullptr);
+        CHECK(PirBucketsFor(k) >= k);
+    }
+    CHECK(FindProfile(1u << 20, (1u << 18) + 1) == nullptr);
+    // The P1 pivot rule equals the simulator's onesided_t (values from
+    // proto/profiles/sim.py), on the plain path and on the log-domain path
+    // (the last two inputs).
+    {
+        struct T {
+            uint32_t kk, m, n, t;
+        } cases[] = {{16, 256, 1048576, 2}, {1024, 256, 1048576, 3}, {1000, 128, 30000, 12},
+            {300, 64, 1200, 29}, {200000, 1024, 300000, 756}, {65536, 512, 1048576, 50},
+            {1, 256, 1000, 1}, {4095, 2048, 5088, 1735}, {262144, 2048, 351786, 1635}};
+        for (const T &c : cases) CHECK(OneSidedTForTest(c.kk, c.m, c.n, 3e-3) == c.t);
     }
     QueryParams p = QueryParams::FromProfile(1024, 20);
     CHECK(p.InBits() == 44);
@@ -2217,6 +2241,77 @@ void TestPirFetch() {
         bad == 0 ? "ok" : "FAIL");
 }
 
+// Large k (k > 1024, up to N/4) end to end at N = 2^14: two large-k rows
+// loaded from a profile file (the compiled large-k rows start at N = 2^20,
+// whose corpus is too big for the unit suite), one P1-P2-F and one
+// P1-P2-P2 shape, caps from proto/profiles/sim.py at the class's kmax.
+// Per k: the selected set equals the plaintext top-k, and all k documents
+// fetched by PIR with the compiled large-k bucket classes (B = 3226 and
+// 6424) decrypt to the corpus documents.
+void TestLargeK() {
+    const uint32_t N = 1u << 14, L = 256;
+    char tmpl[] = "/dev/shm/p2rag-impl-lk-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    uint8_t seed[16] = {43, 43, 43, 43};
+    DealerSetup(dir, N, kEmbdim, 0, L, seed);
+    const std::string path = dir + "/largek_profiles.txt";
+    {
+        FILE *f = fopen(path.c_str(), "w");
+        fprintf(f, "16384 1025 2048 0 1 2 256 256 32 4188 897 130 0.003 3 125833 0.0135 14\n");
+        fprintf(f, "16384 2049 4096 0 1 1 256 256 256 6955 1532 299 0.003 3 174549 0.013 16\n");
+        fclose(f);
+    }
+    LoadProfileFile(path.c_str());
+    for (size_t i = 0; i < SelProfileCount(); i++) {
+        const SelProfileEntry &e = SelProfiles()[i];
+        CHECK(MaterialCounts::For(QueryParams::FromProfile(e.N, e.kmin)).selection_keys() ==
+            e.prov_keys);
+    }
+    E2eCtx ctx;
+    ctx.setup_dir = dir;
+    ctx.meta = LoadPublicMeta(PublicMetaPath(dir));
+    EnsureDcfInit(ctx.meta);
+    int bad = 0;
+    uint32_t qid = 700;
+    for (uint32_t k : {1025u, 2048u, 2049u, 4096u}) {
+        QueryParams qp = QueryParams::FromProfile(N, k);
+        uint8_t qseed[16];
+        PrfStream(seed).Bytes((uint64_t)(N + k) * 16, 16, qseed);
+        std::vector<uint64_t> pl0, pl1;
+        int restarts = 0;
+        bool r = RunE2e(
+            ctx, N, k, {qp, qp, qp, qp}, qid, qseed, &restarts, nullptr, nullptr, &pl0, &pl1);
+        if (!r) {
+            printf("large k N=%u k=%u: e2e query failed\n", N, k);
+            bad++;
+            qid++;
+            continue;
+        }
+        std::vector<PirRow> rows;
+        for (const ReleasedRow &rr : ReleasedRows(pl0, pl1, k, N))
+            rows.push_back({rr.j, rr.k_lo, rr.k_hi, rr.w});
+        PirE2e e = PirRoundTrip(dir, N, L, ctx.meta.pir_salt, qid, rows);
+        int dbad = 0;
+        if (e.refused || e.unplaced.size() != 0 || e.docs.size() != k) dbad = (int)k;
+        else
+            for (uint32_t i = 0; i < k; i++)
+                dbad += e.docs[i].text != SyntheticTextOf(seed, rows[i].j, L);
+        bad += dbad;
+        printf(
+            "large k N=%u k=%u (B=%u, %s): top-k exact, %u docs fetched, %d bad, restarts %d: "
+            "%s\n",
+            N, k, PirBucketsFor(k), k <= 2048 ? "P1-P2-F" : "P1-P2-P2", (unsigned)e.docs.size(),
+            dbad, restarts, dbad == 0 ? "ok" : "FAIL");
+        qid++;
+    }
+    ResetProfileFile();
+    std::string cmd = "rm -rf " + dir;
+    if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+    CHECK(bad == 0);
+    printf("large k (N=2^14; k=1025,2048,2049,4096): %d failures -> %s\n", bad,
+        bad == 0 ? "ok" : "FAIL");
+}
+
 // Forced cuckoo failure: duplicate indices make the exact matching leave
 // the duplicates unplaced (their candidate buckets collide); the request
 // still has the same shape and the user reports the local error.
@@ -2865,6 +2960,7 @@ int main(int argc, char **argv) {
             TestOwnerImport();
         }
         TestPirFetch();
+        TestLargeK();
         TestPirForcedFailure();
         TestPirEmptyBuckets();
         TestPirRefusal();

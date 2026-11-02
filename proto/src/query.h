@@ -177,6 +177,8 @@ void CompactOpen(Transport &peer, int phase, const uint64_t *raw, const uint32_t
 // Comparison-gadget batch evaluation exposed for tests (identity indexing).
 void EvalPairsForTest(
     int party, int in_bits, size_t n, const uint64_t *xhat, const uint8_t *keys, uint32_t *out);
+// The P1 pivot rank rule exposed for tests (the simulator's onesided_t).
+uint32_t OneSidedTForTest(uint32_t kk, uint32_t m, uint32_t n, double eps);
 
 // SHA-256 over the public inputs of one attempt (qid, attempt, N, k, m and
 // the byte length of the user's request). Round 1 carries it so the two

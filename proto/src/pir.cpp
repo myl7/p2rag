@@ -397,6 +397,12 @@ size_t PirService::layout_count() const {
     return impl_->layouts.size();
 }
 
+size_t PirService::max_request_bytes() const {
+    size_t mx = 0;
+    for (const auto &kv : impl_->layouts) mx = std::max(mx, PirRequestBytes(kv.second));
+    return mx;
+}
+
 PirService::~PirService() {
     if (impl_ == nullptr) return;
     if (impl_->store != nullptr) munmap((void *)impl_->store, impl_->store_bytes);

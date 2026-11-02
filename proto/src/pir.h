@@ -132,6 +132,8 @@ public:
         return layout_build_ms_;
     }
     size_t layout_count() const;
+    // Largest request size over the layouts built at construction.
+    size_t max_request_bytes() const;
     size_t answer_bytes(uint32_t k) const {
         return (size_t)LayoutFor(k).B * (doc_len_ + 16);
     }

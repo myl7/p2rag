@@ -1427,6 +1427,9 @@ def f6_main(args, git):
     if args.stage == "abl":
         f6_ablation(args, git)
         return
+    if args.stage == "largek":
+        f6_largek(args, git)
+        return
     if args.stage == "net" and "," in args.net:
         for net in args.net.split(","):
             args.net = net
@@ -1545,6 +1548,48 @@ def f6_ablation(args, git):
                                      mat_budget_gb=args.mat_budget_gb)
             finally:
                 d.stop()
+
+
+LK_RESULTS = os.path.join(ROOT, "results", "largek")
+
+
+def f6_largek(args, git):
+    """Large-k sweep: the compiled table, including the large-k rows above
+    k = 1024 (no k <= N/32 filter), on the method of lat36 (one deployment
+    per N, 2 warm-up and --measured verified queries per k, the bench lock
+    held per N). Point tag lk_N<N>_k<k>_t<threads>_L<L>."""
+    out = F6Csv(args.csv, results=LK_RESULTS)
+    onetime = F6Csv("onetime.csv", F6_ONETIME_FIELDS, results=LK_RESULTS)
+    out.prune_incomplete(args.measured, [x for x in args.drop.split(",") if x])
+    done = out.done_points(args.measured)
+    local = Host()
+    rawdir = os.path.join(LK_RESULTS, "raw")
+    ks = [int(x) for x in args.ks.split(",")]
+    for N in [int(x) for x in args.ns.split(",")]:
+        pts = [(f"lk_N{N}_k{k}_t{args.threads}_L{args.L}", k)
+               for k in ks if k <= N // 4]
+        pts = [(p, k) for p, k in pts if p not in done]
+        if not pts:
+            print(f"N={N}: all points done")
+            continue
+        wait_host()
+        setup = f6_setup(N, onetime, args.L)
+        d = Deployment(f"lk_t{args.threads}_N{N}_L{args.L}", N, args.threads,
+                       args.attempts, local, local, setup, setup, S0_BIND,
+                       S1_BIND, USER_BIND, rawdir=rawdir)
+        try:
+            d.start()
+            f6_record_startup(onetime, d, note=f"largek t{args.threads}")
+            with BenchLock(local):
+                for p, k in pts:
+                    # Material per query is known after the first query;
+                    # reset it so each k sizes its own batches.
+                    d.mat_bytes_attempt = [0, 0]
+                    run_f6_point(out, [d], p, k, git, None,
+                                 n_warm=args.warmup, n_meas=args.measured,
+                                 mat_budget_gb=args.mat_budget_gb)
+        finally:
+            d.stop()
 
 
 def main():

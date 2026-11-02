@@ -48,10 +48,36 @@ def sample_ranks(n, m):
   return sorted(random.sample(range(1, n + 1), m))
 
 
+LOG_UNDERFLOW = -700.0  # below this, q ** n underflows the double range
+
+
 def onesided_t(kk, m, n):
-  p, t = m / n, 1
-  while binom_tail(kk - 1, p, t) > EPS and t < m: t += 1
-  return t
+  """Smallest t >= 1 with binom_tail(kk - 1, m / n, t) <= EPS, capped at m.
+
+  One pass over the partial sums of binom_tail: the sum for t is the sum
+  for t - 1 plus one more term of the same recurrence, so the result is
+  bit-identical to calling binom_tail for every t. When q ** (kk - 1)
+  would underflow (expected sample count above about 700, only at large
+  k), the terms run in the log domain instead; the plain path is unchanged.
+  """
+  nn, p, t = kk - 1, m / n, 1
+  if nn <= 0: return 1
+  q = 1.0 - p
+  logp = nn * math.log(q) < LOG_UNDERFLOW
+  if logp: lt = nn * math.log(q)
+  else: term = q ** nn
+  s, i = 0.0, 0
+  while True:
+    while i < min(t, nn + 1):
+      if logp:
+        s += math.exp(lt)
+        lt += math.log((nn - i) / (i + 1) * p / q) if nn - i > 0 else -math.inf
+      else:
+        s += term
+        term *= (nn - i) / (i + 1) * p / q
+      i += 1
+    if not (max(0.0, 1.0 - s) > EPS and t < m): return t
+    t += 1
 
 
 def attempt(N, k, levels, caps, trace=None):
