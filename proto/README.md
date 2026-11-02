@@ -53,12 +53,13 @@ The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
   (`p2rag_fss_test`).
 - `src/bench_dcf.cpp` — DCF microbenchmark at the runtime widths
   (`p2rag_dcf_bench`).
-- `src/pir.{h,cpp}` — batch two-server DPF-PIR for the ciphertext store:
-  the public bucket layouts (cuckoo hashing with 3 hashes, B per k class
-  from `profiles/pir_buckets.json`), the user's exact-matching placement
-  and fetch flow, and the server's answer path. A bucket of n entries has
-  the DPF domain 2^max(1, ceil(log2 n)) padded with all-zero ciphertexts;
-  dummy positions are uniform over the whole domain.
+- `src/pir.{h,cpp}` — batch two-server information-theoretic PIR for the
+  ciphertext store: the public bucket layouts (cuckoo hashing with 3
+  hashes, B per k class from `profiles/pir_buckets.json`), the user's
+  exact-matching placement and fetch flow, and the server's answer path.
+  A bucket of n entries gets a uniform n-bit vector at S0 and the same
+  vector with the wanted position flipped at S1 (3N bits per request);
+  dummy positions of unused buckets are uniform over [0, n).
 - `profiles/sim.py` — rank-only simulator of the selection levels.
 - `profiles/make_profiles.py` — regenerates `profiles/profiles.json`
   (fixed seeds, byte for byte); `--extra-n N1,N2` adds rows for other
@@ -197,7 +198,7 @@ protocol), or failure (every attempt restarted). On ok the k payload rows
 stays open after a reject or a failure. The user orders the rows by the
 reconstructed composite key w. `--q-file` takes query embeddings (float32
 rows, .npy or raw) instead of generating random queries. With `--public`
-the user fetches the k returned documents by a two-server DPF-PIR batch
+the user fetches the k returned documents by a two-server IT-PIR batch
 after each accepted query; a batch is answered once per query (bound to
 its qid) and never after a reject or a failure. Import a real corpus with
 `p2rag_dealer import --dir D --emb F --docs F --L bytes` (JSONL documents;

@@ -897,10 +897,10 @@ bool MaterialServes(
         memcmp(mat.params().caps, qp.caps, sizeof(qp.caps)) == 0;
 }
 
-// PIR request buffer: at least 2 MiB (the classes k <= 1024 need about
-// 1 MB: 1632 buckets of <= 20-bit domains, keys <= 672 B each), or the
-// largest request of the service's layouts when that is more (the large-k
-// classes); the true length comes from the frame header.
+// PIR request buffer: at least 2 MiB (a request is 4 + ceil(3N / 8)
+// bytes, 1.5 MiB at N = 2^22), or the largest request of the service's
+// layouts when that is more (N >= 2^23); the true length comes from the
+// frame header.
 constexpr size_t kPirCap = 2u << 20;
 
 }  // namespace

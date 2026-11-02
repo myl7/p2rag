@@ -51,8 +51,8 @@ const uint64_t *MapX(const std::string &path, size_t bytes) {
 // reproduced; --seed and the per-purpose key are derivation parents, the
 // per-query keys key the CTR streams. Every secret of a query comes fresh
 // from the OS for that query: the stream key of the share p^(0) and the
-// PIR key (PirFetch derives its DPF root seeds and dummy positions from
-// it), so no two queries share a share or a DPF seed, also across user
+// PIR key (PirFetch derives its bit vectors and dummy positions from
+// it), so no two queries share a share or a PIR vector, also across user
 // processes started with the same --seed.
 enum UserLabel : uint32_t {
     kUserLblQuery = 2,  // synthetic test query vectors
@@ -220,9 +220,6 @@ int main(int argc, char **argv) {
             return 1;
         }
         have_pir = true;
-        // The DPF keys the user generates must expand under the same PRG
-        // keys the servers evaluate with (public parameters).
-        DcfInit(reinterpret_cast<const uint8_t (*)[16]>(meta.prg_state));
     }
     // The PIR layout of k's class, ready before any query is timed.
     double layout_ms = 0;

@@ -582,7 +582,7 @@ F6_COLUMNS = [
     ("u_select_ms", "user: request sent to both reply headers received"),
     ("u_release_ms", "user: reply headers to payload rows received and ordered"),
     ("u_pir_ms", "user: PIR fetch (key generation, transfer, decryption)"),
-    ("u_pir_keygen_ms", "user: PIR placement and DPF key generation"),
+    ("u_pir_keygen_ms", "user: PIR request generation (placement, positions; DPF keys before IT-PIR, the two bit vectors after)"),
     ("u_pir_transfer_ms", "user: PIR request sent to answers received (includes server answer)"),
     ("u_pir_decode_ms", "user: XOR of the answers and GCM decryption"),
     ("s0_select_ms", "S0 selection time (first frame to payload ready, all attempts)"),
@@ -1126,7 +1126,10 @@ def _run_f6_point_locked(out, deps, point, k, git, n_warm, n_meas, batch,
                          max_queries, probe, peer_state, mat_budget_gb, sample,
                          no_state):
     import contextlib
-    max_queries = max_queries or 3 * (n_warm + n_meas)
+    # P2RAG_MAX_QUERIES raises the default cap (a busy shared host makes
+    # most queries invalid by the co-tenant rule).
+    max_queries = max_queries or int(os.environ.get("P2RAG_MAX_QUERIES", 0)) \
+        or 3 * (n_warm + n_meas)
     done = {d.tag: 0 for d in deps}
     sent = {d.tag: 0 for d in deps}
     start = {d.tag: d.qid for d in deps}
@@ -1430,6 +1433,9 @@ def f6_main(args, git):
     if args.stage == "largek":
         f6_largek(args, git)
         return
+    if args.stage == "itpir":
+        f6_largek(args, git, results=IT_RESULTS, prefix="it")
+        return
     if args.stage == "net" and "," in args.net:
         for net in args.net.split(","):
             args.net = net
@@ -1551,22 +1557,23 @@ def f6_ablation(args, git):
 
 
 LK_RESULTS = os.path.join(ROOT, "results", "largek")
+IT_RESULTS = os.path.join(ROOT, "results", "itpir")
 
 
-def f6_largek(args, git):
+def f6_largek(args, git, results=LK_RESULTS, prefix="lk"):
     """Large-k sweep: the compiled table, including the large-k rows above
     k = 1024 (no k <= N/32 filter), on the method of lat36 (one deployment
     per N, 2 warm-up and --measured verified queries per k, the bench lock
     held per N). Point tag lk_N<N>_k<k>_t<threads>_L<L>."""
-    out = F6Csv(args.csv, results=LK_RESULTS)
-    onetime = F6Csv("onetime.csv", F6_ONETIME_FIELDS, results=LK_RESULTS)
+    out = F6Csv(args.csv, results=results)
+    onetime = F6Csv("onetime.csv", F6_ONETIME_FIELDS, results=results)
     out.prune_incomplete(args.measured, [x for x in args.drop.split(",") if x])
     done = out.done_points(args.measured)
     local = Host()
-    rawdir = os.path.join(LK_RESULTS, "raw")
+    rawdir = os.path.join(results, "raw")
     ks = [int(x) for x in args.ks.split(",")]
     for N in [int(x) for x in args.ns.split(",")]:
-        pts = [(f"lk_N{N}_k{k}_t{args.threads}_L{args.L}", k)
+        pts = [(f"{prefix}_N{N}_k{k}_t{args.threads}_L{args.L}", k)
                for k in ks if k <= N // 4]
         pts = [(p, k) for p, k in pts if p not in done]
         if not pts:
@@ -1574,12 +1581,12 @@ def f6_largek(args, git):
             continue
         wait_host()
         setup = f6_setup(N, onetime, args.L)
-        d = Deployment(f"lk_t{args.threads}_N{N}_L{args.L}", N, args.threads,
+        d = Deployment(f"{prefix}_t{args.threads}_N{N}_L{args.L}", N, args.threads,
                        args.attempts, local, local, setup, setup, S0_BIND,
                        S1_BIND, USER_BIND, rawdir=rawdir)
         try:
             d.start()
-            f6_record_startup(onetime, d, note=f"largek t{args.threads}")
+            f6_record_startup(onetime, d, note=f"{args.stage} t{args.threads}")
             with BenchLock(local):
                 for p, k in pts:
                     # Material per query is known after the first query;

@@ -2128,23 +2128,51 @@ void TestOwnerImport() {
 // ---- PIR tests. ----
 
 // The user side of one batch: runs PirFetch against two in-process server
-// threads (each reads the request and answers from the store).
+// threads (each reads the request and answers from the store). shape_ok
+// checks the two-server IT-PIR request: both halves carry the qid and
+// have zero tail bits, and their bit vectors differ in exactly one bit in
+// every non-empty bucket and in none of the empty ones.
 struct PirE2e {
     std::vector<JsonlDoc> docs;
     std::vector<uint32_t> unplaced;
     bool refused = false;
     bool ok = false;
+    bool shape_ok = false;
 };
+
+bool PirRequestShapeOk(const PirLayout &lay, uint32_t qid, const std::vector<uint8_t> &r0,
+    const std::vector<uint8_t> &r1) {
+    const size_t want = PirRequestBytes(lay), vbits = lay.offsets[lay.B];
+    if (r0.size() != want || r1.size() != want) return false;
+    uint32_t q0 = 0, q1 = 0;
+    memcpy(&q0, r0.data(), 4);
+    memcpy(&q1, r1.data(), 4);
+    if (q0 != qid || q1 != qid) return false;
+    auto bit = [](const std::vector<uint8_t> &r, size_t i) {
+        return (r[4 + i / 8] >> (i % 8)) & 1;
+    };
+    for (size_t i = vbits; i < (want - 4) * 8; i++)
+        if (bit(r0, i) || bit(r1, i)) return false;
+    for (uint32_t b = 0; b < lay.B; b++) {
+        uint32_t diff = 0;
+        for (uint32_t s = lay.offsets[b]; s < lay.offsets[b + 1]; s++)
+            diff += bit(r0, s) != bit(r1, s);
+        if (diff != (lay.counts[b] > 0 ? 1u : 0u)) return false;
+    }
+    return true;
+}
 
 PirE2e PirRoundTrip(const std::string &dir, uint32_t N, uint32_t L, const uint8_t salt[16],
     uint32_t qid, const std::vector<PirRow> &rows) {
     PirE2e out;
     PairRun u0, u1;
+    std::vector<uint8_t> got[2];
     auto server = [&](int party, Transport *tp) {
         PirService svc(party, ServerDir(dir, party), N, L, salt);
         const PirLayout &lay = svc.LayoutFor((uint32_t)rows.size());
         std::vector<uint8_t> buf(PirRequestBytes(lay));
         tp->Recv(kPhPir, buf.data(), buf.size());
+        got[party] = buf;
         int64_t ans_ns = 0, bytes_out = 0;
         svc.AnswerFrom(buf.data(), buf.size(), (uint32_t)rows.size(), *tp, &ans_ns, &bytes_out);
     };
@@ -2157,6 +2185,8 @@ PirE2e PirRoundTrip(const std::string &dir, uint32_t N, uint32_t L, const uint8_
         qid, N, L, salt, seed, rows, *u0.t1, *u1.t1, &out.docs, &out.unplaced, &tim, &out.refused);
     t0.join();
     t1.join();
+    const PirLayout lay = PirLayout::Build(N, PirBucketsFor((uint32_t)rows.size()), salt);
+    out.shape_ok = PirRequestShapeOk(lay, qid, got[0], got[1]);
     return out;
 }
 
@@ -2193,6 +2223,9 @@ void TestPirFetch() {
             memcpy(ksh[pr].data(), kd.data(), kd.size());
         }
         const uint32_t kmax = N / 32 > 1024 ? 1024 : N / 32;
+        // At N = 2^14 the server splits every bucket of more than 100
+        // slots into segments (an uneven last one included).
+        g_pir_answer_seg = N == (1u << 14) ? 100 : 2048;
         for (uint32_t k : {1u, 16u, 17u, 100u, 101u, kmax}) {
             QueryParams qp = QueryParams::FromProfile(N, k);
             uint8_t qseed[16];
@@ -2210,9 +2243,9 @@ void TestPirFetch() {
             for (const ReleasedRow &rr : ReleasedRows(pl0, pl1, k, N))
                 rows.push_back({rr.j, rr.k_lo, rr.k_hi, rr.w});
             PirE2e e = PirRoundTrip(dir, N, L, ctx.meta.pir_salt, 500, rows);
-            if (e.refused || e.unplaced.size() != 0 || e.docs.size() != k) {
-                printf("pir fetch N=%u k=%u: refused=%d unplaced=%zu docs=%zu/%u\n", N, k,
-                    (int)e.refused, e.unplaced.size(), e.docs.size(), k);
+            if (e.refused || e.unplaced.size() != 0 || e.docs.size() != k || !e.shape_ok) {
+                printf("pir fetch N=%u k=%u: refused=%d unplaced=%zu docs=%zu/%u shape=%d\n", N, k,
+                    (int)e.refused, e.unplaced.size(), e.docs.size(), k, (int)e.shape_ok);
                 bad++;
                 continue;
             }
@@ -2232,6 +2265,7 @@ void TestPirFetch() {
                 bad += dbad;
             }
         }
+        g_pir_answer_seg = 2048;
         printf("pir fetch N=%u: all k classes checked\n", N);
         std::string cmd = "rm -rf " + dir;
         if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
@@ -2274,6 +2308,8 @@ void TestLargeK() {
     int bad = 0;
     uint32_t qid = 700;
     for (uint32_t k : {1025u, 2048u, 2049u, 4096u}) {
+        // k = 2049 and 4096 decrypt on the OpenMP threads.
+        g_pir_parallel_decode_min = k > 2048 ? 2049 : 8192;
         QueryParams qp = QueryParams::FromProfile(N, k);
         uint8_t qseed[16];
         PrfStream(seed).Bytes((uint64_t)(N + k) * 16, 16, qseed);
@@ -2292,7 +2328,7 @@ void TestLargeK() {
             rows.push_back({rr.j, rr.k_lo, rr.k_hi, rr.w});
         PirE2e e = PirRoundTrip(dir, N, L, ctx.meta.pir_salt, qid, rows);
         int dbad = 0;
-        if (e.refused || e.unplaced.size() != 0 || e.docs.size() != k) dbad = (int)k;
+        if (e.refused || e.unplaced.size() != 0 || e.docs.size() != k || !e.shape_ok) dbad = (int)k;
         else
             for (uint32_t i = 0; i < k; i++)
                 dbad += e.docs[i].text != SyntheticTextOf(seed, rows[i].j, L);
@@ -2304,6 +2340,7 @@ void TestLargeK() {
             dbad, restarts, dbad == 0 ? "ok" : "FAIL");
         qid++;
     }
+    g_pir_parallel_decode_min = 8192;
     ResetProfileFile();
     std::string cmd = "rm -rf " + dir;
     if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
@@ -2315,9 +2352,10 @@ void TestLargeK() {
 // Forced cuckoo failure: duplicate indices make the exact matching leave
 // the duplicates unplaced (their candidate buckets collide); the request
 // still has the same shape and the user reports the local error.
-// Empty buckets: a small corpus in the largest class (3N < B) leaves most
-// buckets empty; their DPF domain is 2 (padding only), the dummy positions
-// cover the whole domain, and every fetched document still decrypts.
+// Empty and unused buckets: a small corpus in a large class (3N < B)
+// leaves most buckets empty (no request bits, a zero answer block) and
+// most non-empty buckets unused (a uniform dummy position); every fetched
+// document still decrypts and the request has the IT-PIR shape.
 void TestPirEmptyBuckets() {
     const uint32_t N = 256, L = 256, k = 101;
     char tmpl[] = "/dev/shm/p2rag-impl-pire-XXXXXX";
@@ -2327,14 +2365,9 @@ void TestPirEmptyBuckets() {
     const SetupMeta meta = LoadPublicMeta(PublicMetaPath(dir));
     EnsureDcfInit(meta);
     const PirLayout lay = PirLayout::Build(N, PirBucketsFor(k), meta.pir_salt);
-    uint32_t empty = 0, bad_dom = 0;
-    for (uint32_t b = 0; b < lay.B; b++) {
-        empty += lay.counts[b] == 0;
-        const uint32_t n = std::max<uint32_t>(1, lay.counts[b]);
-        int want = 1;
-        while ((1u << want) < n) want++;
-        bad_dom += lay.dom_bits[b] != want;
-    }
+    uint32_t empty = 0;
+    for (uint32_t b = 0; b < lay.B; b++) empty += lay.counts[b] == 0;
+    const bool size_ok = PirRequestBytes(lay) == 4 + ((size_t)3 * N + 7) / 8;
     std::vector<uint64_t> ksh[2];
     for (int pr = 0; pr < 2; pr++) {
         std::string kd = ReadFileBytes(ServerDir(dir, pr) + "/K.bin", (size_t)N * 16);
@@ -2350,14 +2383,14 @@ void TestPirEmptyBuckets() {
     int fails = 0;
     for (uint32_t rep = 0; rep < 4; rep++) {
         PirE2e e = PirRoundTrip(dir, N, L, meta.pir_salt, rep, rows);
-        if (!e.ok || e.refused || !e.unplaced.empty() || e.docs.size() != k) {
+        if (!e.ok || e.refused || !e.unplaced.empty() || e.docs.size() != k || !e.shape_ok) {
             fails++;
             continue;
         }
         for (uint32_t i = 0; i < k; i++)
             if (e.docs[i].text != SyntheticTextOf(seed, rows[i].j, L)) fails++;
     }
-    const bool ok = empty > lay.B / 2 && bad_dom == 0 && fails == 0;
+    const bool ok = empty > lay.B / 2 && size_ok && fails == 0;
     CHECK(ok);
     printf("pir empty buckets (N=256, B=%u, %u empty): %d failures -> %s\n", lay.B, empty, fails,
         ok ? "ok" : "FAIL");
@@ -2418,6 +2451,104 @@ void TestPirForcedFailure() {
             !e.refused && e.unplaced.size() == 1 && e.docs.size() == 3 && dbad == 0 ? "ok"
                                                                                     : "FAIL");
     }
+    std::string cmd = "rm -rf " + dir;
+    if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
+}
+
+// The placer (stamps, free candidate first) leaves exactly the indices
+// unplaced that Kuhn's plain depth-first search with the visited array
+// cleared before every search leaves unplaced (the reference below), and
+// its matching is valid: every placed index sits in one of its candidate
+// buckets, in exactly one bucket. Random candidate graphs at the bucket
+// ratios of the profile classes and on a tight one (B = k) where many
+// indices stay unplaced.
+bool RefAugment(uint32_t idx, const std::vector<uint32_t> &cand, std::vector<uint8_t> &vis,
+    std::vector<int32_t> &match) {
+    for (uint32_t t = 0; t < 3; t++) {
+        const uint32_t b = cand[(size_t)idx * 3 + t];
+        if (vis[b]) continue;
+        vis[b] = 1;
+        if (match[b] < 0 || RefAugment((uint32_t)match[b], cand, vis, match)) {
+            match[b] = (int32_t)idx;
+            return true;
+        }
+    }
+    return false;
+}
+
+void TestPirPlaceLinear() {
+    std::mt19937_64 rng(77);
+    int diffs = 0, cases = 0;
+    for (uint32_t k : {16u, 100u, 1024u, 5000u})
+        for (uint32_t B : {k, PirBucketsFor(std::min(k, 1024u)) * (k > 1024 ? 5 : 1)})
+            for (int rep = 0; rep < 5; rep++) {
+                std::vector<uint32_t> idx(k), cand((size_t)k * 3);
+                for (uint32_t i = 0; i < k; i++) {
+                    idx[i] = i;
+                    uint32_t c[3];
+                    PirBucketsOf(rng(), B, (const uint8_t *)"place-linear-sal", c);
+                    memcpy(&cand[(size_t)i * 3], c, 12);
+                }
+                std::vector<int32_t> m_new, m_ref(B, -1);
+                std::vector<uint32_t> un_new = PirPlace(idx, cand, B, &m_new), un_ref;
+                std::vector<uint8_t> vis(B);
+                for (uint32_t i = 0; i < k; i++) {
+                    std::fill(vis.begin(), vis.end(), 0);
+                    if (!RefAugment(i, cand, vis, m_ref)) un_ref.push_back(i);
+                }
+                std::vector<int> seen(k, 0);
+                bool valid = true;
+                for (uint32_t b = 0; b < B; b++) {
+                    const int32_t i = m_new[b];
+                    if (i < 0) continue;
+                    seen[i]++;
+                    valid &= cand[(size_t)i * 3] == b || cand[(size_t)i * 3 + 1] == b ||
+                        cand[(size_t)i * 3 + 2] == b;
+                }
+                for (uint32_t i = 0; i < k; i++) valid &= seen[i] <= 1;
+                size_t placed = 0;
+                for (int c : seen) placed += c;
+                valid &= placed + un_new.size() == k;
+                diffs += !valid || un_new != un_ref;
+                cases++;
+            }
+    CHECK(diffs == 0);
+    printf("pir placement vs plain Kuhn (%d graphs): %d differ -> %s\n", cases, diffs,
+        diffs == 0 ? "ok" : "FAIL");
+}
+
+// Malformed lengths at the answer path: a request one byte short or one
+// byte long is refused with status 1 and no blocks; the exact length is
+// answered with status 0 and B blocks.
+void TestPirMalformed() {
+    const uint32_t N = 1024, L = 256, k = 16;
+    char tmpl[] = "/dev/shm/p2rag-impl-pirm-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    uint8_t seed[16] = {59, 59, 59, 59};
+    DealerSetup(dir, N, kEmbdim, 0, L, seed);
+    const SetupMeta meta = LoadPublicMeta(PublicMetaPath(dir));
+    PirService svc(0, ServerDir(dir, 0), N, L, meta.pir_salt);
+    const PirLayout &lay = svc.LayoutFor(k);
+    const size_t want = PirRequestBytes(lay);
+    int fails = 0;
+    for (size_t len : {want - 1, want + 1, want}) {
+        PairRun u;
+        std::vector<uint8_t> req(len, 0x5a);
+        uint8_t st = 9;
+        std::vector<uint8_t> blk((size_t)lay.B * (L + 16));
+        std::thread rd([&]() {
+            u.t1->Recv(kPhPir, &st, 1);
+            if (st == 0) u.t1->Recv(kPhPir, blk.data(), blk.size());
+        });
+        int64_t ns = 0, bytes = 0;
+        const bool r = svc.AnswerFrom(req.data(), req.size(), k, *u.t0, &ns, &bytes);
+        rd.join();
+        const bool good = len == want ? r && st == 0 : !r && st == 1;
+        fails += !good;
+    }
+    CHECK(fails == 0);
+    printf("pir malformed length (want %zu bytes, tried -1/+1/exact): %d failures -> %s\n", want,
+        fails, fails == 0 ? "ok" : "FAIL");
     std::string cmd = "rm -rf " + dir;
     if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
 }
@@ -2506,22 +2637,12 @@ void TestPirRefusal() {
         return pl;
     };
     const uint32_t B = PirBucketsFor(16);
-    // A well-formed batch for qid: random positions, correct sizes.
+    // A well-formed batch for qid: random bit vectors of the right length.
     auto SendBatch = [&](uint32_t qid) {
-        const uint32_t Nl = N;
-        const PirLayout lay = PirLayout::Build(Nl, B, ctx.meta.pir_salt);
-        const size_t req_bytes = PirRequestBytes(lay);
-        std::vector<uint8_t> req(req_bytes);
+        const PirLayout lay = PirLayout::Build(N, B, ctx.meta.pir_salt);
+        std::vector<uint8_t> req(PirRequestBytes(lay));
+        PrfStream((const uint8_t *)"pir-refusal-key0").Bytes(0, req.size(), req.data());
         memcpy(req.data(), &qid, 4);
-        PrfStream kseed((const uint8_t *)"pir-refusal-key0");
-        size_t off = 4;
-        for (uint32_t b = 0; b < B; b++) {
-            uint8_t seeds[32];
-            kseed.Bytes((uint64_t)b * 32, 32, seeds);
-            DpfGen(lay.dom_bits[b], 0, (const uint8_t (*)[16])seeds, req.data() + off,
-                req.data() + off);
-            off += DpfKeyBytes(lay.dom_bits[b]);
-        }
         u0.t1->Send(kPhPir, req.data(), req.size());
         u1.t1->Send(kPhPir, req.data(), req.size());
     };
@@ -2963,6 +3084,8 @@ int main(int argc, char **argv) {
         TestLargeK();
         TestPirForcedFailure();
         TestPirEmptyBuckets();
+        TestPirPlaceLinear();
+        TestPirMalformed();
         TestPirRefusal();
     }
     TestRestartHarness();

@@ -1,25 +1,34 @@
-// Batch two-server DPF-PIR for the ciphertext store: cuckoo-hashed bucket
-// layouts, the user's fetch flow, and the server's answer path.
+// Batch two-server information-theoretic PIR for the ciphertext store:
+// cuckoo-hashed bucket layouts, the user's fetch flow, and the server's
+// answer path.
 //
 // Batching: 3 public hash functions map every document to a distinct
 // 3-subset of [B] buckets (B per k class from profiles/pir_buckets.json);
 // every document is listed in all 3 of its buckets, so a server touches
 // about 3N store rows per query independent of k. The user places its k
-// indices into buckets by an exact bipartite matching (augmenting paths)
-// and sends one DPF key per bucket to each server: the real in-bucket
-// position for a used bucket, a random position for an empty one. With
-// these B the placement failure probability is below 2^-40 for every k of
-// each class; there is never a second batch. On failure the user still
-// sends the same B keys (random positions for the unplaced indices) and
-// reports a local error for the unplaced documents.
+// indices into buckets by an exact bipartite matching (augmenting paths).
+// With these B the placement failure probability is at most 2^-41 for
+// every k of each class; there is never a second batch. On failure the
+// user still sends a request of the same shape (random positions for the
+// unplaced indices) and reports a local error for the unplaced documents.
+//
+// Per bucket b with n_b entries (Chor et al., two servers): the user
+// samples a uniform n_b-bit vector v_b, sends v_b to S0 and v_b XOR e_pos
+// to S1, where pos is the in-bucket position of the wanted document, or a
+// uniform position in [0, n_b) for an unused bucket. Each server answers
+// with the XOR of the entries whose bit is 1, so the two answers XOR to
+// entry pos. Each server alone sees a uniform vector.
 //
 // A server answers exactly one batch per accepted query, bound to its qid;
-// a batch for any other qid, a second batch for the same qid, or a batch
-// after a rejected query is refused with a status byte and the connection
-// stays in sync.
+// a batch for any other qid, a second batch for the same qid, a batch
+// after a rejected query, or a batch of the wrong length is refused with a
+// status byte and the connection stays in sync.
 //
 // Wire formats (phase kPhPir on the user connection):
-//   request: [qid u32][B DPF keys, the public size of each bucket's domain]
+//   request: [qid u32][ceil(3N / 8) bytes: the B bit vectors concatenated
+//            in bucket order, bucket b at bits offsets[b] ..
+//            offsets[b + 1] - 1, LSB first in each byte; the tail bits of
+//            the last byte are zero]
 //   reply:   [status u8][on ok: B blocks of L + 16 bytes]
 
 #pragma once
@@ -30,7 +39,6 @@
 #include <string>
 #include <vector>
 
-#include "dcf_wrap.h"
 #include "profiles.h"
 #include "store.h"
 #include "transport.h"
@@ -43,17 +51,12 @@ namespace p2rag {
 void PirBucketsOf(uint64_t j, uint32_t B, const uint8_t salt[16], uint32_t out[3]);
 
 // The public bucket layout of one (N, k class): per bucket the sorted list
-// of its documents, the domain width, and prefix offsets into a flat
-// index array. Identical on both servers and recomputable by the user
-// from (N, B, salt) alone.
+// of its documents and prefix offsets into a flat index array (also the
+// bit offsets of the buckets' vectors in a request). Identical on both
+// servers and recomputable by the user from (N, B, salt) alone.
 struct PirLayout {
     uint32_t B = 0;
-    std::vector<uint32_t> counts;  // documents per bucket
-    // Per bucket: the DPF domain is D = 2^dom_bits with dom_bits =
-    // max(1, ceil(log2(max(1, n)))) for n entries (the DPF needs at least
-    // one bit, so D = 2 for n <= 1). Positions n..D-1 are padding entries,
-    // all-zero ciphertexts.
-    std::vector<int> dom_bits;
+    std::vector<uint32_t> counts;   // documents per bucket
     std::vector<uint32_t> offsets;  // prefix sums, B + 1 entries
     std::vector<uint32_t> docs;     // concatenated sorted bucket lists
     static PirLayout Build(uint32_t N, uint32_t B, const uint8_t salt[16]);
@@ -74,13 +77,16 @@ struct PirLayout {
 double PirPrepareUserLayout(
     uint32_t N, uint32_t B, const uint8_t salt[16], const std::string &cache_dir, bool *built);
 
-// Request size of a layout: qid plus one key per bucket.
+// Request size of a layout: qid plus one bit per bucket entry (3N bits),
+// rounded up to a byte.
 size_t PirRequestBytes(const PirLayout &lay);
 
 // Places indices into their candidate buckets by an exact bipartite
 // matching (Kuhn's augmenting paths). match[b] receives the index placed
 // in bucket b or -1. Returns the list of unplaced indices (empty with
-// probability >= 1 - 2^-40 for honest queries).
+// probability >= 1 - 2^-41 for honest queries). Each search marks
+// buckets with its own stamp (no clearing) and takes a free candidate
+// bucket before it descends, so a search is short in the typical case.
 std::vector<uint32_t> PirPlace(const std::vector<uint32_t> &indices,
     const std::vector<uint32_t> &buckets_of /* 3 per index, row-major */, uint32_t B,
     std::vector<int32_t> *match);
@@ -94,21 +100,33 @@ struct PirRow {
 
 // User-side PIR timings (ms).
 struct PirTimings {
+    // keygen_ms: placement, positions and the two bit vectors.
     double keygen_ms = 0, transfer_ms = 0, decode_ms = 0;
 };
 
 // Builds and sends the batch for the given rows on both user connections,
 // then reads, combines and decrypts the answers. seed is fresh secret user
-// randomness for this batch: it derives the DPF root seeds and the random
-// positions of the unused buckets. Unplaced indices are fetched at random
-// positions and reported in *unplaced_out. For every successfully fetched
-// row, docs_out receives the decrypted document (id, text). Returns false
-// on a refused batch, a GCM tag failure (a wrong key or a corrupted
-// answer), or any unplaced index.
+// randomness for this batch: it keys the CTR streams of the bit vectors
+// and of the random positions of the unused buckets. Unplaced indices are
+// fetched at random positions and reported in *unplaced_out. For every
+// successfully fetched row, docs_out receives the decrypted document (id,
+// text), in row order; for large k the rows are decrypted on the OpenMP
+// threads.
+// Returns false on a refused batch, a GCM tag failure (a wrong key or a
+// corrupted answer), or any unplaced index.
+// Smallest k whose rows PirFetch hashes and decrypts on the OpenMP
+// threads (a
+// variable so the tests can cover the parallel path at small k).
+extern uint32_t g_pir_parallel_decode_min;
+
 bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16],
     const uint8_t seed[16], const std::vector<PirRow> &rows, Transport &s0, Transport &s1,
     std::vector<JsonlDoc> *docs_out, std::vector<uint32_t> *unplaced_out, PirTimings *tim,
     bool *refused_out);
+
+// Largest number of bucket slots one server work item XORs (a variable
+// so the tests can cover buckets split into several segments).
+extern uint32_t g_pir_answer_seg;
 
 // Server-side PIR state: the store mapping and the per-class layouts.
 class PirService {

@@ -1,4 +1,4 @@
-// Batch two-server DPF-PIR: bucket assignment, layouts, cuckoo placement,
+// Batch two-server IT-PIR: bucket assignment, layouts, cuckoo placement,
 // the user's fetch flow, and the server's answer computation.
 
 #include "pir.h"
@@ -23,6 +23,13 @@
 #include "prng.h"
 
 namespace p2rag {
+
+// A user process runs one query, so its first parallel region pays the
+// thread start (about 25 ms on cs11369a next to a server's threads); one
+// row takes about 3 us to decrypt and its bucket hash about 0.75 us, so
+// threads pay off only for thousands of rows.
+uint32_t g_pir_parallel_decode_min = 8192;
+uint32_t g_pir_answer_seg = 2048;
 
 // ---- bucket assignment ----
 
@@ -97,14 +104,9 @@ PirLayout PirLayout::Build(uint32_t N, uint32_t B, const uint8_t salt[16]) {
     }
     // Bucket lists sorted by document index: the in-bucket position of a
     // document is its rank, the same value the user computes.
-    lay.dom_bits.assign(B, 1);
 #pragma omp parallel for
-    for (int64_t b = 0; b < (int64_t)B; b++) {
+    for (int64_t b = 0; b < (int64_t)B; b++)
         std::sort(lay.docs.begin() + lay.offsets[b], lay.docs.begin() + lay.offsets[b + 1]);
-        int bits = 1;
-        while ((1u << bits) < lay.counts[b]) bits++;
-        lay.dom_bits[b] = bits;
-    }
     return lay;
 }
 
@@ -148,12 +150,6 @@ bool PirLayout::Load(
     lay.offsets.assign(B + 1, 0);
     for (uint32_t b = 0; b < B; b++) lay.offsets[b + 1] = lay.offsets[b] + lay.counts[b];
     if (lay.offsets[B] != (uint32_t)lay.docs.size()) return false;
-    lay.dom_bits.assign(B, 1);
-    for (uint32_t b = 0; b < B; b++) {
-        int bits = 1;
-        while ((1u << bits) < lay.counts[b]) bits++;
-        lay.dom_bits[b] = bits;
-    }
     *out = std::move(lay);
     return true;
 }
@@ -185,23 +181,36 @@ double PirPrepareUserLayout(
 }
 
 size_t PirRequestBytes(const PirLayout &lay) {
-    size_t n = 4;
-    for (uint32_t b = 0; b < lay.B; b++) n += DpfKeyBytes(lay.dom_bits[b]);
-    return n;
+    return 4 + ((size_t)lay.offsets[lay.B] + 7) / 8;
 }
 
 // ---- cuckoo placement (exact bipartite matching) ----
 
 namespace {
 
-// Kuhn's algorithm: bucket b is matched to the index placed in it.
-bool Augment(uint32_t idx, const std::vector<uint32_t> &cand, std::vector<uint8_t> &visited,
-    std::vector<int32_t> &match) {
+// Kuhn's algorithm: bucket b is matched to the index placed in it. A
+// bucket is visited in the current search iff visited[b] == stamp, so no
+// search clears the array. Every step first takes a free unvisited
+// candidate bucket, if there is one, before it descends into a matched
+// one: the search then rarely goes deep. Which indices stay unplaced does
+// not depend on the augmenting paths chosen (index i is unplaced iff
+// indices 0..i have no larger matching than 0..i-1), so this order leaves
+// the same indices unplaced as the plain depth-first search.
+bool Augment(uint32_t idx, const std::vector<uint32_t> &cand, std::vector<uint32_t> &visited,
+    uint32_t stamp, std::vector<int32_t> &match) {
     for (uint32_t t = 0; t < 3; t++) {
         const uint32_t b = cand[(size_t)idx * 3 + t];
-        if (visited[b]) continue;
-        visited[b] = 1;
-        if (match[b] < 0 || Augment((uint32_t)match[b], cand, visited, match)) {
+        if (visited[b] != stamp && match[b] < 0) {
+            visited[b] = stamp;
+            match[b] = (int32_t)idx;
+            return true;
+        }
+    }
+    for (uint32_t t = 0; t < 3; t++) {
+        const uint32_t b = cand[(size_t)idx * 3 + t];
+        if (visited[b] == stamp) continue;
+        visited[b] = stamp;
+        if (match[b] < 0 || Augment((uint32_t)match[b], cand, visited, stamp, match)) {
             match[b] = (int32_t)idx;
             return true;
         }
@@ -215,11 +224,9 @@ std::vector<uint32_t> PirPlace(const std::vector<uint32_t> &indices,
     const std::vector<uint32_t> &buckets_of, uint32_t B, std::vector<int32_t> *match) {
     match->assign(B, -1);
     std::vector<uint8_t> matched(indices.size(), 0);
-    std::vector<uint8_t> visited(B);
-    for (size_t i = 0; i < indices.size(); i++) {
-        std::fill(visited.begin(), visited.end(), 0);
-        if (Augment((uint32_t)i, buckets_of, visited, *match)) matched[i] = 1;
-    }
+    std::vector<uint32_t> visited(B, 0);
+    for (size_t i = 0; i < indices.size(); i++)
+        if (Augment((uint32_t)i, buckets_of, visited, (uint32_t)i + 1, *match)) matched[i] = 1;
     std::vector<uint32_t> unplaced;
     for (size_t i = 0; i < indices.size(); i++)
         if (!matched[i]) unplaced.push_back(indices[i]);
@@ -238,35 +245,32 @@ bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16]
     const uint32_t k = (uint32_t)rows.size();
     const uint32_t B = PirBucketsFor(k);
     const PirLayout &lay = UserLayout(N, B, salt);
-    // Key generation time: placement, positions and the DPF keys.
+    // Request generation time: placement, positions and the bit vectors.
     int64_t t0 = NowNs();
     std::vector<uint32_t> idx(k);
     for (uint32_t i = 0; i < k; i++) idx[i] = rows[i].j;
     std::vector<uint32_t> cand((size_t)k * 3);
-    for (uint32_t i = 0; i < k; i++) PirBucketsOf(rows[i].j, B, salt, &cand[(size_t)i * 3]);
+#pragma omp parallel for if (k >= g_pir_parallel_decode_min)
+    for (int64_t i = 0; i < (int64_t)k; i++) PirBucketsOf(rows[i].j, B, salt, &cand[(size_t)i * 3]);
     std::vector<int32_t> match;
     *unplaced_out = PirPlace(idx, cand, B, &match);
-    uint8_t pos_key[16], dpf_key[16];
+    uint8_t pos_key[16], vec_key[16];
     PrfStream::DeriveKey(seed, 1, pos_key);
-    PrfStream::DeriveKey(seed, 2, dpf_key);
+    PrfStream::DeriveKey(seed, 2, vec_key);
 
     // Position per bucket: the real in-bucket position for a used bucket,
-    // a uniform random position for an empty one. Unplaced indices keep no
-    // bucket (they are reported as local errors), and every unused or
-    // unplaced bucket keeps its random position, so the request shape never
-    // depends on the placement.
-    std::vector<uint32_t> pos(B);
+    // a uniform random position in [0, n_b) for an unused one (an empty
+    // bucket has none). Unplaced indices keep no bucket (they are reported
+    // as local errors), and every unused or unplaced bucket keeps its
+    // random position, so the request shape never depends on the placement.
+    std::vector<uint32_t> pos(B, 0);
     {
-        // Dummy positions are uniform over the whole domain [0, D), padding
-        // included (D is a power of two, so masking is exact); this also
-        // covers empty buckets.
+        // 64 random bits reduced mod n_b: the bias is below n_b / 2^64.
         PrfStream rng(pos_key);
-        for (uint32_t b = 0; b < B; b++) {
-            const uint64_t dmask = ((uint64_t)1 << lay.dom_bits[b]) - 1;
-            uint64_t raw = 0;
-            rng.Bytes((uint64_t)b * 8, 8, (uint8_t *)&raw);
-            pos[b] = (uint32_t)(raw & dmask);
-        }
+        std::vector<uint64_t> raw(B);
+        rng.Bytes(0, (uint64_t)B * 8, (uint8_t *)raw.data());
+        for (uint32_t b = 0; b < B; b++)
+            if (lay.counts[b] > 0) pos[b] = (uint32_t)(raw[b] % lay.counts[b]);
     }
     std::vector<int32_t> row_bucket(k, -1);
     for (uint32_t b = 0; b < B; b++) {
@@ -277,21 +281,22 @@ bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16]
         }
     }
 
-    // Key generation: one DPF key pair per bucket.
+    // The bit vectors: S0 gets v (uniform, from the CTR stream), S1 gets v
+    // with the bit of each non-empty bucket's position flipped.
     const size_t req_bytes = PirRequestBytes(lay);
+    const size_t vbits = lay.offsets[B];
     std::vector<uint8_t> req(req_bytes), req1(req_bytes);
     memcpy(req.data(), &qid, 4);
-    memcpy(req1.data(), &qid, 4);
     {
-        PrfStream kseed(dpf_key);
-        size_t off = 4;
-        for (uint32_t b = 0; b < B; b++) {
-            uint8_t seeds[32];
-            kseed.Bytes((uint64_t)b * 32, 32, seeds);
-            DpfGen(lay.dom_bits[b], pos[b], (const uint8_t (*)[16])seeds, req.data() + off,
-                req1.data() + off);
-            off += DpfKeyBytes(lay.dom_bits[b]);
-        }
+        PrfStream vrng(vec_key);
+        vrng.Bytes(0, req_bytes - 4, req.data() + 4);
+        if (vbits % 8 != 0) req[req_bytes - 1] &= (uint8_t)((1u << (vbits % 8)) - 1);
+    }
+    memcpy(req1.data(), req.data(), req_bytes);
+    for (uint32_t b = 0; b < B; b++) {
+        if (lay.counts[b] == 0) continue;
+        const size_t bit = (size_t)lay.offsets[b] + pos[b];
+        req1[4 + bit / 8] ^= (uint8_t)(1u << (bit % 8));
     }
     if (tim) tim->keygen_ms = (double)(NowNs() - t0) / 1e6;
 
@@ -313,27 +318,43 @@ bool PirFetch(uint32_t qid, uint32_t N, uint32_t doc_len, const uint8_t salt[16]
     s1.Recv(kPhPir, blocks1.data(), blocks1.size());
     if (tim) tim->transfer_ms += (double)(NowNs() - t0) / 1e6;
 
+    // Combine and decrypt the rows (in parallel for large k); report and
+    // collect them in row order afterwards. status: 0 ok, 1 unplaced, 2
+    // tag failure, 3 malformed plaintext.
     t0 = NowNs();
+    std::vector<JsonlDoc> docs(k);
+    std::vector<uint8_t> status(k, 1);
+#pragma omp parallel if (k >= g_pir_parallel_decode_min)
+    {
+        std::vector<uint8_t> ct(row), pt(doc_len);
+#pragma omp for schedule(dynamic, 64)
+        for (int64_t ii = 0; ii < (int64_t)k; ii++) {
+            const uint32_t i = (uint32_t)ii;
+            const int32_t b = row_bucket[i];
+            if (b < 0) continue;  // unplaced: reported as a local error
+            const uint8_t *x0 = blocks0.data() + (size_t)b * row;
+            const uint8_t *x1 = blocks1.data() + (size_t)b * row;
+            for (size_t t = 0; t < row; t++) ct[t] = x0[t] ^ x1[t];
+            uint8_t key[16];
+            memcpy(key, &rows[i].k_lo, 8);
+            memcpy(key + 8, &rows[i].k_hi, 8);
+            if (!GcmDecrypt(key, rows[i].j, ct.data(), doc_len, pt.data())) status[i] = 2;
+            else if (!DocUnpack(pt.data(), doc_len, &docs[i].id, &docs[i].text)) status[i] = 3;
+            else status[i] = 0;
+        }
+    }
     for (uint32_t i = 0; i < k; i++) {
         const int32_t b = row_bucket[i];
-        if (b < 0) continue;  // unplaced: reported as a local error
-        std::vector<uint8_t> ct(row), pt(doc_len);
-        for (size_t t = 0; t < row; t++)
-            ct[t] = blocks0[(size_t)b * row + t] ^ blocks1[(size_t)b * row + t];
-        uint8_t key[16];
-        memcpy(key, &rows[i].k_lo, 8);
-        memcpy(key + 8, &rows[i].k_hi, 8);
-        if (!GcmDecrypt(key, rows[i].j, ct.data(), doc_len, pt.data())) {
+        if (status[i] == 2) {
             fprintf(stderr, "PIR: GCM tag failure for document %u (bucket %d, pos %u, count %u)\n",
                 rows[i].j, (int)b, pos[b], lay.counts[b]);
             return false;
         }
-        JsonlDoc doc;
-        if (!DocUnpack(pt.data(), doc_len, &doc.id, &doc.text)) {
+        if (status[i] == 3) {
             fprintf(stderr, "PIR: malformed plaintext for document %u\n", rows[i].j);
             return false;
         }
-        docs_out->push_back(doc);
+        if (status[i] == 0) docs_out->push_back(std::move(docs[i]));
     }
     if (tim) tim->decode_ms = (double)(NowNs() - t0) / 1e6;
     return unplaced_out->empty();
@@ -418,60 +439,75 @@ const PirLayout &PirService::LayoutFor(uint32_t k) const {
     return it->second;
 }
 
-namespace {
-
-// Cumulative key offset of bucket b inside a request buffer.
-std::vector<size_t> KeyOffsets(const PirLayout &lay) {
-    std::vector<size_t> off(lay.B + 1, 4);
-    for (uint32_t b = 0; b < lay.B; b++) off[b + 1] = off[b] + DpfKeyBytes(lay.dom_bits[b]);
-    return off;
-}
-
-}  // namespace
-
 bool PirService::AnswerFrom(const uint8_t *req, size_t req_len, uint32_t k, Transport &user,
     int64_t *answer_ns, int64_t *bytes_out) {
     const PirLayout &lay = LayoutFor(k);
-    const std::vector<size_t> koff = KeyOffsets(lay);
-    if (req_len != koff[lay.B]) {
+    const size_t want = PirRequestBytes(lay);
+    if (req_len != want) {
         // A malformed batch is refused with the status byte; the connection
         // stays in sync (the frame was read whole).
-        fprintf(stderr, "PIR request size %zu, want %zu: refused\n", req_len, koff[lay.B]);
+        fprintf(stderr, "PIR request size %zu, want %zu: refused\n", req_len, want);
         uint8_t refuse = 1;
         user.Send(kPhPir, &refuse, 1);
         return false;
     }
     const size_t row = (size_t)doc_len_ + 16;
-    const int party = impl_->party;
     const uint8_t *store = impl_->store;
+    const uint8_t *bits = req + 4;
     std::vector<uint8_t> blocks((size_t)lay.B * row);
     int64_t t0 = NowNs();
-#pragma omp parallel
+    // Block b is the XOR of the entries of bucket b whose request bit is 1
+    // (bit offsets[b] + x selects entry x). The work is split into
+    // segments of at most g_pir_answer_seg slots, so a few large buckets (small k)
+    // still keep every thread busy: a bucket of one segment XORs straight
+    // into its block, a larger one into per-segment partial blocks that
+    // are combined afterwards.
+    const uint32_t kSeg = g_pir_answer_seg;
+    struct Seg {
+        uint32_t lo, hi;
+        uint8_t *out;
+    };
+    std::vector<Seg> segs;
+    // split: the buckets of more than one segment; their partials are
+    // split_first[i] .. split_first[i + 1] - 1.
+    std::vector<uint32_t> split;
+    std::vector<size_t> split_first;
+    size_t n_part = 0;
+    for (uint32_t b = 0; b < lay.B; b++)
+        if (lay.counts[b] > kSeg) n_part += (lay.counts[b] + kSeg - 1) / kSeg;
+    std::vector<uint8_t> partial(n_part * row);
     {
-        // Per-thread scratch for the full-domain evaluation (the wrapper
-        // writes one share byte per point).
-        std::vector<uint8_t> shares;
-        uint8_t *blk = nullptr;
-#pragma omp for schedule(dynamic, 4)
-        for (int64_t b = 0; b < (int64_t)lay.B; b++) {
-            const int bits = lay.dom_bits[b];
-            const size_t dom = (size_t)1 << bits;
-            const uint32_t n = lay.counts[b];
-            shares.assign(dom, 0);
-            DpfEvalAllBytes(bits, party, req + koff[b], shares.data());
-            blk = blocks.data() + (size_t)b * row;
-            memset(blk, 0, row);
-            // The share bytes sum to 1{x = alpha} in Z_{2^8}; the low bit
-            // of each party's share is its selection mask, so the two
-            // blocks XOR to the selected row. The answer covers the whole
-            // domain: positions n..D-1 are padding entries, all-zero
-            // ciphertexts, whose XOR contribution is zero, so only the n
-            // stored rows are read.
-            for (uint32_t x = 0; x < n; x++) {
-                if ((shares[x] & 1) == 0) continue;
-                const uint8_t *src = store + (size_t)lay.docs[lay.offsets[b] + x] * row;
-                for (size_t t = 0; t < row; t++) blk[t] ^= src[t];
+        size_t p = 0;
+        for (uint32_t b = 0; b < lay.B; b++) {
+            const uint32_t lo = lay.offsets[b], hi = lay.offsets[b + 1];
+            if (hi - lo <= kSeg) {
+                segs.push_back({lo, hi, blocks.data() + (size_t)b * row});
+                continue;
             }
+            split.push_back(b);
+            split_first.push_back(p);
+            for (uint32_t s = lo; s < hi; s += kSeg, p++)
+                segs.push_back({s, std::min(hi, s + kSeg), partial.data() + p * row});
+        }
+        split_first.push_back(p);
+    }
+#pragma omp parallel for schedule(dynamic, 4)
+    for (int64_t i = 0; i < (int64_t)segs.size(); i++) {
+        uint8_t *dst = segs[i].out;
+        memset(dst, 0, row);
+        for (uint32_t s = segs[i].lo; s < segs[i].hi; s++) {
+            if (((bits[s >> 3] >> (s & 7)) & 1) == 0) continue;
+            const uint8_t *src = store + (size_t)lay.docs[s] * row;
+            for (size_t t = 0; t < row; t++) dst[t] ^= src[t];
+        }
+    }
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int64_t i = 0; i < (int64_t)split.size(); i++) {
+        uint8_t *blk = blocks.data() + (size_t)split[i] * row;
+        memset(blk, 0, row);
+        for (size_t p = split_first[i]; p < split_first[i + 1]; p++) {
+            const uint8_t *src = partial.data() + p * row;
+            for (size_t t = 0; t < row; t++) blk[t] ^= src[t];
         }
     }
     if (answer_ns) *answer_ns = NowNs() - t0;
