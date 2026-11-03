@@ -550,7 +550,9 @@ import shlex  # noqa: E402
 # of the harness itself (their rows are not measurements).
 BENCH_LOCK = os.environ.get("P2RAG_BENCH_LOCK", "/home/myl/data/bench.lock")
 COTENANT_MAX = 16.0
-F6_RESULTS = os.path.join(ROOT, "results", "F6")
+# P2RAG_F6_RESULTS redirects every F6 stage (re-measurements).
+F6_RESULTS = os.environ.get("P2RAG_F6_RESULTS",
+                            os.path.join(ROOT, "results", "F6"))
 REMOTE_ROOT = "~/app/p2rag-impl"
 
 # Column -> meaning, written to results/F6/columns.csv next to the data.
@@ -769,7 +771,7 @@ class Deployment:
 
     def __init__(self, tag, N, threads, attempts, h0, h1, setup0, setup1,
                  bind0, bind1, bind_user, net="none", rawdir=None,
-                 profile_file=""):
+                 profile_file="", qid_mark_dir=None):
         self.tag, self.N, self.threads, self.attempts = tag, N, threads, attempts
         # Ablation: an alternative profile table for the dealer and both
         # servers ("" = the compiled table).
@@ -794,6 +796,11 @@ class Deployment:
         self.user_out = f"/tmp/p2rag_f6_{uniq}_user.jsonl"
         self.layout_cache = f"/tmp/p2rag_f6_layouts"
         self.mat_bytes_attempt = [0, 0]
+        # Concurrent deployments on one setup (throughput) need their own
+        # qid mark files: a shared <share-dir>/qid_mark races on its
+        # temporary file. None keeps the server default.
+        self.qid_marks = None if qid_mark_dir is None else [
+            os.path.join(qid_mark_dir, f"{tag}_s{b}.mark") for b in (0, 1)]
 
     @staticmethod
     def _bps(mbps):
@@ -816,10 +823,21 @@ class Deployment:
         self.ip = [self.h0.ip(), self.h1.ip()] if self.cross else \
             ["127.0.0.1", "127.0.0.1"]
         # Both servers start at the larger of their durable qid marks.
+        hs = ((0, self.h0, self.setup0), (1, self.h1, self.setup1))
         self.qid = max(read_qid_mark(lambda c: h.run(c).stdout,
-                                     f"{setup}/s{b}")
-                       for b, h, setup in ((0, self.h0, self.setup0),
-                                           (1, self.h1, self.setup1)))
+                                     f"{setup}/s{b}") for b, h, setup in hs)
+        mark = ["", ""]
+        if self.qid_marks:
+            # Own mark files, never below the shared marks.
+            for b, h, _ in hs:
+                m = self.qid_marks[b]
+                cur = h.run(f"cat {m} 2>/dev/null").stdout.strip()
+                self.qid = max(self.qid, int(cur or 0))
+            for b, h, _ in hs:
+                m = self.qid_marks[b]
+                h.run(f"mkdir -p {os.path.dirname(m)}; "
+                      f"[ -s {m} ] || echo {self.qid} > {m}")
+                mark[b] = f" --qid-mark {m}"
         common = (f"--N {self.N} --queries 1000000000 --threads "
                   f"{self.threads} --attempts {self.attempts} "
                   f"--qid-start {self.qid} {self._shim()}{self.pf}")
@@ -827,12 +845,12 @@ class Deployment:
                 f"--public {self.setup0}/public.bin --share-dir "
                 f"{self.setup0}/s0 --qdir {self.mat[0]}/s0 "
                 f"--peer-port {self.port_peer} --user-port {self.port_u[0]} "
-                f"{common} --out {self.stats[0]}")
+                f"{common}{mark[0]} --out {self.stats[0]}")
         cmd1 = (f"{self.bind1} {self.h1.bin}/p2rag_server --party 1 "
                 f"--public {self.setup1}/public.bin --share-dir "
                 f"{self.setup1}/s1 --qdir {self.mat[1]}/s1 "
                 f"--peer-host {self.ip[0]} --peer-port {self.port_peer} "
-                f"--user-port {self.port_u[1]} {common} "
+                f"--user-port {self.port_u[1]} {common}{mark[1]} "
                 f"--out {self.stats[1]}")
         self.cmds = (cmd0, cmd1)
         if not self.cross:
@@ -1314,7 +1332,9 @@ def f6_throughput(args, git):
                       f"--preferred=1")
                 deps.append(Deployment(f"p{P}_{i}_N{N}", N, t, 1, local, local,
                                        setup, setup, b0, b1, USER_BIND,
-                                       rawdir=os.path.join(F6_RESULTS, "raw")))
+                                       rawdir=os.path.join(F6_RESULTS, "raw"),
+                                       qid_mark_dir=os.path.join(
+                                           setup, "qid_marks_tput")))
             completed = failed = waves = 0
             wall = dealer_total = 0.0
             lat, cots, loads = [], [], []
@@ -1326,10 +1346,14 @@ def f6_throughput(args, git):
                 # One lock for the whole point (dealer waves included).
                 point_lock.__enter__()
                 per_q = 0.0
-                while min(d.qid for d in deps) < args.tput_queries:
+                # Servers start at their durable qid mark, so count the
+                # queries of this point from each deployment's first qid.
+                q0 = {d.tag: d.qid for d in deps}
+                ran = lambda: min(d.qid - q0[d.tag] for d in deps)
+                while ran() < args.tput_queries:
                     W = 1 if per_q == 0 else max(1, min(4, int(
                         args.mat_budget_gb // (P * per_q))))
-                    W = min(W, args.tput_queries - min(d.qid for d in deps))
+                    W = min(W, args.tput_queries - ran())
                     jobs = [(d, d.qid + w) for d in deps for w in range(W)]
                     t_d = time.time()
                     with cf.ThreadPoolExecutor(8) as ex:
@@ -1395,7 +1419,7 @@ def f6_throughput(args, git):
                         d.qid += W
                     print(f"  [{point}] wave {waves}: W={W} "
                           f"{t1 - t0:.2f}s cot {a0[2]:.1f}/{a1[2]:.1f} "
-                          f"done {min(d.qid for d in deps)}", flush=True)
+                          f"done {ran()}", flush=True)
             finally:
                 if point_lock.p is not None:
                     point_lock.__exit__(None, None, None)
@@ -1497,10 +1521,12 @@ def f6_main(args, git):
                             # anyway so the study's load disturbs nobody.
                             run_f6_point(out, deps, p, k, git, local, n_warm=0,
                                          n_meas=args.measured, sample=False,
-                                         max_queries=2 * args.measured)
+                                         max_queries=2 * args.measured,
+                                         mat_budget_gb=args.mat_budget_gb)
                             continue
                         run_f6_point(out, deps, p, k, git, plock,
-                                     n_warm=args.warmup, n_meas=args.measured)
+                                     n_warm=args.warmup, n_meas=args.measured,
+                                     mat_budget_gb=args.mat_budget_gb)
                     except PointInvalid as e:
                         print(f"POINT INVALID: {e}", file=sys.stderr,
                               flush=True)
@@ -1510,7 +1536,8 @@ def f6_main(args, git):
                 d.stop()
 
 
-ABL_RESULTS = os.path.join(ROOT, "results", "ablation")
+ABL_RESULTS = os.environ.get("P2RAG_ABL_RESULTS",
+                             os.path.join(ROOT, "results", "ablation"))
 
 
 def f6_ablation(args, git):
