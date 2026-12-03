@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file half_tree_dpf.cuh
- * @copyright Apache License, Version 2.0. Copyright (C) 2026 Yulong Ming <i@myl7.org>.
- * @author Yulong Ming <i@myl7.org>
+ * @copyright Apache License, Version 2.0. Copyright (C) 2026 the fss authors.
+ * @author the fss authors
  *
  * @brief 2-party distributed point function (DPF) using the Half-Tree scheme.
  *

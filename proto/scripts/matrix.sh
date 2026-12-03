@@ -4,6 +4,6 @@
 # are skipped by run_local.py.
 # Start with: cd ~/app/p2rag-impl && setsid bash proto/scripts/matrix.sh \
 #   > results/nohup_matrix.out 2>&1 &
-cd /home/myl/app/p2rag-impl
+cd "$HOME"/app/p2rag-impl
 python3 proto/scripts/run_local.py matrix --csv results/matrix.csv
 echo MATRIX_DONE

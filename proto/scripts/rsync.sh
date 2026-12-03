@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Rsync the source of truth to a build/run host (default cs11369a)
+# Rsync the source of truth to a build/run host (first argument)
 # and stamp the git hash of the local tree (the remote carries no .git).
 set -euo pipefail
-HOST="${1:-cs11369a}"
+HOST="${1:?usage: rsync.sh <host>}"
 cd "$(dirname "$0")/../.."
 HASH=$(git rev-parse HEAD)
 DIRTY=$(git status --porcelain -- proto include src CMakeLists.txt | wc -l | tr -d ' ')

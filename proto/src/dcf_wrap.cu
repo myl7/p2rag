@@ -1,5 +1,5 @@
 // DCF wrapper implementation: the only translation unit that includes the
-// myl7/fss headers. Compiled as CUDA host code (the fss headers need
+// fss headers. Compiled as CUDA host code (the fss headers need
 // libcu++ / cuda_runtime.h even on the CPU path) and with AES-NI enabled.
 
 #include "dcf_wrap.h"
@@ -118,7 +118,7 @@ uint32_t DcfEvalW(int in_bits, int party, const uint8_t *key, uint64_t x) {
 // f(x) = 1{x == alpha} over a power-of-two domain, output group Z_{2^8}
 // (additive byte shares). kDpfUseHalfTree selects the variant with the
 // faster host full-domain evaluation, as measured by p2rag_dcf_bench on
-// cs11369a (2026-10-28: HalfTreeDpf wins at every tested width).
+// host-a (2026-10-28: HalfTreeDpf wins at every tested width).
 
 namespace {
 

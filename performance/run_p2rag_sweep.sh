@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# P2RAG server-time sweep on cs11369a. Reproduces the akprag.csv (N,k') grid as the
+# P2RAG server-time sweep on host-a. Reproduces the akprag.csv (N,k') grid as the
 # same-hardware reference point. Server time = retrieval.c "Total Time" (excludes user Gen).
 # kStep = ceil(log2(N/k')) = n_pow2 - k_pow2 (exact for powers of two).
 set -euo pipefail
 cd "$(dirname "$0")/.."            # repo root: impl/p2rag
 REPO=$(pwd)
 RAW="$REPO/performance/raw_logs"
-OUT="$REPO/performance/akprag_cs11369a.csv"
+OUT="$REPO/performance/akprag_host-a.csv"
 mkdir -p "$RAW"
 echo "n_pow2,k_pow2,time_ms" > "$OUT"
 REPEATS=7

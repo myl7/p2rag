@@ -126,4 +126,4 @@
   n=17 k=10 S=7 rep=5 -> 656.665087 ms
   n=17 k=10 S=7 rep=6 -> 653.289557 ms
   n=17 k=10 S=7 rep=7 -> 648.591995 ms
-DONE. CSV: /home/myl/dev/research/impl/p2rag/performance/akprag_cs11369a.csv
+DONE. CSV: /home/user/dev/research/impl/p2rag/performance/akprag_host-a.csv

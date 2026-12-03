@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file eval_all_gpu.cuh
- * @copyright Apache License, Version 2.0. Copyright (C) 2026 Yulong Ming <i@myl7.org>.
- * @author Yulong Ming <i@myl7.org>
+ * @copyright Apache License, Version 2.0. Copyright (C) 2026 the fss authors.
+ * @author the fss authors
  *
  * @brief GPU full-domain evaluation (EvalAll) for DPF, HalfTree DPF, packed HalfTree DPF,
  * DCF, VDPF (with host-side Prove), and Grotto DCF (Preprocess and EvalAll).

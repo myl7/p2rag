@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file vdmpf.cuh
- * @copyright Apache License, Version 2.0. Copyright (C) 2026 Yulong Ming <i@myl7.org>.
- * @author Yulong Ming <i@myl7.org>
+ * @copyright Apache License, Version 2.0. Copyright (C) 2026 the fss authors.
+ * @author the fss authors
  *
  * @brief 2-party verifiable distributed multi-point function (VDMPF).
  *

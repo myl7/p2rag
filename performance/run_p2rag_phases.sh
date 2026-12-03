@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # P2RAG phase-split bench at 36 threads (socket-0 physical cores).
 set -euo pipefail
-cd /home/myl/dev/research/impl/p2rag
+cd "$HOME"/dev/research/impl/p2rag
 REPO=$(pwd)
 RAW="$REPO/performance/raw_logs_phases"
 OUT="$REPO/performance/p2rag_phases_36t.csv"

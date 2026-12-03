@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file prp/chacha_feistel.cuh
- * @copyright Apache License, Version 2.0. Copyright (C) 2026 Yulong Ming <i@myl7.org>.
- * @author Yulong Ming <i@myl7.org>
+ * @copyright Apache License, Version 2.0. Copyright (C) 2026 the fss authors.
+ * @author the fss authors
  *
  * @brief Small-domain PRP via 4-round Feistel network with a ChaCha20-based round
  *   function and cycle-walking.

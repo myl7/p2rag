@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-machine sanity runs: S0 + user on cs11369a, S1 on cs659b, real
+"""Cross-machine sanity runs: S0 + user on host-a, S1 on host-b, real
 network between the servers (shim off), 16 threads each.
 
 Runs from a machine that can ssh to both hosts. No cross-host data
@@ -23,8 +23,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from run_local import (CSV_FIELDS, git_hash, sh)  # noqa: E402
 
-A = "cs11369a"
-B = "cs659b"
+A = os.environ.get("P2RAG_HOST_A", "host-a")
+B = os.environ.get("P2RAG_HOST_B", "host-b")
 ADIR = "~/app/p2rag-impl"
 BDIR = "~/app/p2rag-impl"
 SETUP = ADIR + "/setup"
@@ -85,7 +85,7 @@ def probe_link(a, b, port_hint=None):
 
 
 def f6_cross(args):
-    """F6 real-network points: S0 and the user on cs11369a, S1 on cs659b,
+    """F6 real-network points: S0 and the user on host-a, S1 on host-b,
     16 threads per server, shim off. Each host holds the same full setup
     (fixed seed) and regenerates the same material from the same dealer
     seed; each server is given only its own directories. The link is

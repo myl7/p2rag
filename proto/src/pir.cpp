@@ -25,7 +25,7 @@
 namespace p2rag {
 
 // A user process runs one query, so its first parallel region pays the
-// thread start (about 25 ms on cs11369a next to a server's threads); one
+// thread start (about 25 ms on host-a next to a server's threads); one
 // row takes about 3 us to decrypt and its bucket hash about 0.75 us, so
 // threads pay off only for thousands of rows.
 uint32_t g_pir_parallel_decode_min = 8192;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file dcf.cuh
- * @copyright Apache License, Version 2.0. Copyright (C) 2026 Yulong Ming <i@myl7.org>.
- * @author Yulong Ming <i@myl7.org>
+ * @copyright Apache License, Version 2.0. Copyright (C) 2026 the fss authors.
+ * @author the fss authors
  *
  * Modified for P2RAG (2026-10-27): added the compact key layout, PackKey() and
  * EvalCompact(); Eval() now runs through EvalWith(). See proto/vendor/fss/VENDORED.md.

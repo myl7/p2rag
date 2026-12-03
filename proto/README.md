@@ -15,7 +15,7 @@ query vector is in the valid set (coordinates within +-2^16 and norm
 bounded): malformed or malicious queries are rejected at a fixed point of
 the protocol, before anything is released.
 
-The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
+The DCF is the fss library (link removed for the anonymous review) release 1.3.0
 (commit `5c5605f`), vendored at `vendor/fss` with a compact key layout
 (`vendor/fss/VENDORED.md`), compiled as CUDA host code in `src/dcf_wrap.cu`
 (host-only, AES-NI; there is no GPU code).
@@ -66,20 +66,20 @@ The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
   corpus sizes.
 - `scripts/gen_profiles.py` — writes `src/profiles.inc` from
   `profiles/profiles.json`.
-- `scripts/rsync.sh` — push the repo to cs11369a:~/app/p2rag-impl (stamps
+- `scripts/rsync.sh` — push the repo to host-a:~/app/p2rag-impl (stamps
   GIT_HASH).
-- `scripts/run_local.py` — measurement driver: both servers on cs11369a
+- `scripts/run_local.py` — measurement driver: both servers on host-a
   with numactl pinning and strict material lifecycle.
-- `scripts/cross_run.py` — S0 on cs11369a, S1 on cs659b.
+- `scripts/cross_run.py` — S0 on host-a, S1 on host-b.
 - `scripts/matrix.sh` + `matrix_summarize.py` — the latency matrix.
 - `scripts/restart_harness.sh` — restart-rate measurement.
 - `scripts/tie_harness.sh` + `tie_summarize.py` — exhaustive-k tie sweep.
 
-## Build (on cs11369a)
+## Build (on host-a)
 
 ```
 ./proto/scripts/rsync.sh
-ssh cs11369a
+ssh host-a
 cd ~/app/p2rag-impl
 cmake -B build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
@@ -90,8 +90,8 @@ Binaries land in `build/proto/`.
 ## Tests
 
 ```
-ssh cs11369a ./build/proto/p2rag_test          # unit + e2e suite
-ssh cs11369a ./build/proto/p2rag_fss_test      # vendored-fss compact layout
+ssh host-a ./build/proto/p2rag_test          # unit + e2e suite
+ssh host-a ./build/proto/p2rag_fss_test      # vendored-fss compact layout
 ```
 
 The suite covers the comparison gadget (wrap boundaries and ties at the

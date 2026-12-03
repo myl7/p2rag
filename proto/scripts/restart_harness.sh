@@ -4,7 +4,7 @@
 # verification every 128th query).
 # Start with: cd ~/app/p2rag-impl && setsid bash proto/scripts/restart_harness.sh \
 #   > results/nohup_restart.out 2>&1 &
-cd /home/myl/app/p2rag-impl
+cd "$HOME"/app/p2rag-impl
 mkdir -p results/restart
 SHARDS=6
 run_set () {  # N nq

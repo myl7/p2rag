@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Large-k sweep driver for cs11369a (results/largek). Restartable: every
+# Large-k sweep driver for host-a (results/largek). Restartable: every
 # point that already has its measured queries in results/largek/latency.csv
 # is skipped by run_local.py. One run_local.py call per point; each holds
-# /home/myl/data/bench.lock (flock) for its timed queries. A point whose
+# ~/data/bench.lock (flock) for its timed queries. A point whose
 # estimated peak memory exceeds MEM_LIMIT_GB is skipped and logged.
-# Start: cd /home/myl/data/lk && setsid nohup bash run_all.sh > run_all.log 2>&1 < /dev/null &
+# Start: cd ~/data/lk && setsid nohup bash run_all.sh > run_all.log 2>&1 < /dev/null &
 set -u
 REPO=~/app/p2rag-impl
-LK=/home/myl/data/lk
+LK=$HOME/data/lk
 STATUS=$LK/run_all.status
 MEM_LIMIT_GB=140
 cd "$REPO" || exit 1

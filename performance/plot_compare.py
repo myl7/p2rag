@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Merged 4-system server-time comparison on cs11369a (server time only).
+"""Merged 4-system server-time comparison on host-a (server time only).
 
-Systems: p2RAG (re-run on cs11369a), PIR-RAG (official Paillier, as-released),
+Systems: p2RAG (re-run on host-a), PIR-RAG (official Paillier, as-released),
 SecureRAG (CPU-CKKS cost model), RemoteRAG (Paillier cost model). All measured/modeled on
-cs11369a at 96 threads. Two panels: vary N at k'=16; vary k' at N=2^17. Log-log.
+host-a at 96 threads. Two panels: vary N at k'=16; vary k' at N=2^17. Log-log.
 """
 import os, math
 import pandas as pd
@@ -39,8 +39,8 @@ def ksweep(g):  # N=2^17
     return s
 
 
-# --- p2RAG (cs11369a) ---
-p2 = grid_mean(os.path.join(HERE, "akprag_cs11369a.csv"))
+# --- p2RAG (host-a) ---
+p2 = grid_mean(os.path.join(HERE, "akprag_host-a.csv"))
 # --- SecureRAG / RemoteRAG cost models ---
 sr = grid_mean(os.path.join(IMPL, "securerag-costmodel", "results", "securerag_perf.csv"))
 rr = grid_mean(os.path.join(IMPL, "remoterag-costmodel", "results", "remoterag_perf.csv"))

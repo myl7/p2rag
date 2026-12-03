@@ -29,7 +29,7 @@ COLS = ["total_p50_ms", "total_p95_ms", "select_p50_ms", "pir_p50_ms",
         "up_kib", "down_kib", "pir_up_kib", "pir_down_kib", "rounds", "ss_mib"]
 HEADER = [
     "# Second IT-PIR re-measurement, one row per (stage, point, deployment); new = batch two-server IT-PIR (2bd8bf3), old = batch DPF-PIR (results/F6, results/ablation) on the same harness and settings.",
-    "# stage: lat36 (36 threads, one host), lat1 (1- and 36-thread deployments interleaved), net (emulated links), real (S1 on cs659b, 16 threads), abl (profile ablation, L = 1024), tput (throughput, k = 16, A = 1), layout (server PIR layout build at startup).",
+    "# stage: lat36 (36 threads, one host), lat1 (1- and 36-thread deployments interleaved), net (emulated links), real (S1 on host-b, 16 threads), abl (profile ablation, L = 1024), tput (throughput, k = 16, A = 1), layout (server PIR layout build at startup).",
     "# n: valid measured queries. verified: queries (warm-up and measured) with top-k equal to the plaintext top-k and all k documents decrypted, over all queries of the point.",
     "# total_p50_ms / total_p95_ms: user-perceived latency (request sent to last document decrypted). select_p50_ms: server selection (max of S0, S1).",
     "# pir_p50_ms: user PIR time (request generation, transfer incl. server answer, decryption); pir_gen/transfer/decode_ms its P50 parts; pir_answer_ms: S0 PIR answer computation (P50).",

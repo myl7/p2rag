@@ -1,4 +1,4 @@
-// Thin wrapper around the myl7/fss DCF and DPF (v1.3.0, commit 5c5605f,
+// Thin wrapper around the fss DCF and DPF (v1.3.0, commit 5c5605f,
 // vendored in vendor/fss with a compact key layout; see
 // vendor/fss/VENDORED.md).
 //

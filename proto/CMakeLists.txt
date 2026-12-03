@@ -3,7 +3,7 @@
 # This file is included via add_subdirectory(proto), so paths are relative
 # to this directory.
 #
-# DCF: the myl7/fss library (v1.3.0, commit 5c5605f, headers vendored at
+# DCF: the fss library (v1.3.0, commit 5c5605f, headers vendored at
 # vendor/fss/include) is compiled as CUDA host code - its headers need
 # libcu++ even on the CPU path. All fss usage lives in dcf_wrap.cu behind
 # dcf_wrap.h.

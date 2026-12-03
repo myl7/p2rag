@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Re-measurement of the F6 numbers that depend on the document fetch, after
-# the switch to batch two-server IT-PIR (results/itpir2). Runs on cs11369a.
+# the switch to batch two-server IT-PIR (results/itpir2). Runs on host-a.
 # Each stage is one run_local.py call with the settings of the original F6
 # run; run_local.py skips points that already have 20 valid measured
 # queries and prunes interrupted ones, so the script is restartable. Every
-# timed point holds /home/myl/data/bench.lock (flock) inside run_local.py.
-# Start: cd /home/myl/data/itpir2 && setsid nohup bash run_all.sh >> run_all.log 2>&1 < /dev/null &
+# timed point holds ~/data/bench.lock (flock) inside run_local.py.
+# Start: cd ~/data/itpir2 && setsid nohup bash run_all.sh >> run_all.log 2>&1 < /dev/null &
 set -u
 REPO=~/app/p2rag-impl
-DATA=/home/myl/data/itpir2
+DATA=$HOME/data/itpir2
 STATUS=$DATA/run_all.status
 PASSES=6
 export P2RAG_F6_RESULTS=$REPO/results/itpir2

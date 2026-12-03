@@ -1,6 +1,6 @@
 # Vendored fss
 
-Upstream: myl7/fss, tag v1.3.0, commit 5c5605fa864504cca2babd8c3db0a39f6c3cc648.
+Upstream: fss, tag v1.3.0, commit 5c5605fa864504cca2babd8c3db0a39f6c3cc648.
 License: Apache-2.0 (`LICENSE.txt`, copied unchanged).
 Only `include/` is vendored.
 

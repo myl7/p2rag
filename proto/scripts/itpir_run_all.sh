@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# IT-PIR re-measurement driver for cs11369a (results/itpir). Restartable:
+# IT-PIR re-measurement driver for host-a (results/itpir). Restartable:
 # every point whose own CSV (results/itpir/pt_<tag>.csv) already has 20
 # valid measured queries is skipped. One run_local.py call per point; each
-# holds /home/myl/data/bench.lock (flock) for its timed queries. A point
+# holds ~/data/bench.lock (flock) for its timed queries. A point
 # whose estimated peak memory exceeds MEM_LIMIT_GB is skipped and logged.
-# Start: cd /home/myl/data/itpir && setsid nohup bash run_all.sh >> run_all.log 2>&1 < /dev/null &
+# Start: cd ~/data/itpir && setsid nohup bash run_all.sh >> run_all.log 2>&1 < /dev/null &
 set -u
 REPO=~/app/p2rag-impl
-IT=/home/myl/data/itpir
+IT=$HOME/data/itpir
 STATUS=$IT/run_all.status
 MEM_LIMIT_GB=140
 MAXQ=200       # query cap per point (warm-up plus measured, valid or not)

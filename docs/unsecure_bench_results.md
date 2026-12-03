@@ -1,6 +1,6 @@
 # Unsecure Retrieval Benchmark Results
 
-Machine: cs11369a (144 cores)
+Machine: host-a (144 cores)
 Binary: `unsecure/bench.c`, compiled with `-O3`, OpenMP enabled
 Dim: 1024, topK: 16, embeddings: float32
 

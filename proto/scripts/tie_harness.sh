@@ -6,7 +6,7 @@
 # Start with: cd ~/app/p2rag-impl && setsid bash proto/scripts/tie_harness.sh \
 #   > results/nohup_tie.out 2>&1 &
 # PGID lands in results/tie.pgid.
-cd /home/myl/app/p2rag-impl
+cd "$HOME"/app/p2rag-impl
 mkdir -p results/tie
 echo $$ > results/tie.pgid  # not the setsid group; see shard PGIDs below
 LOGDIR=results/tie

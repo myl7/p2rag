@@ -560,7 +560,7 @@ import shlex  # noqa: E402
 
 # The shared benchmark lock; P2RAG_BENCH_LOCK overrides it for smoke runs
 # of the harness itself (their rows are not measurements).
-BENCH_LOCK = os.environ.get("P2RAG_BENCH_LOCK", "/home/myl/data/bench.lock")
+BENCH_LOCK = os.environ.get("P2RAG_BENCH_LOCK", os.path.expanduser("~/data/bench.lock"))
 COTENANT_MAX = 16.0
 # P2RAG_F6_RESULTS redirects every F6 stage (re-measurements).
 F6_RESULTS = os.environ.get("P2RAG_F6_RESULTS",
