@@ -23,3 +23,7 @@ paper/
 
 # Local checkouts of third-party code; not part of this repository.
 third_party/
+
+# Agents
+.agents
+.zcode
