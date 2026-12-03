@@ -51,6 +51,9 @@ target_link_libraries(p2rag_core PUBLIC OpenSSL::Crypto OpenMP::OpenMP_CXX
 add_executable(p2rag_dealer src/main_dealer.cpp)
 target_link_libraries(p2rag_dealer PRIVATE p2rag_core)
 
+add_executable(p2rag_owner src/main_owner.cpp)
+target_link_libraries(p2rag_owner PRIVATE p2rag_core)
+
 add_executable(p2rag_server src/main_server.cpp)
 target_link_libraries(p2rag_server PRIVATE p2rag_core)
 

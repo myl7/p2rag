@@ -59,7 +59,7 @@ def main():
   ap.add_argument("--csv", default="")
   args = ap.parse_args()
   # The deployed classes, against the exact values of cuckoo_bound.py.
-  for k, B, exact in [(16, 112, -42.1), (100, 256, -41.6), (1024, 1632, -46.8)]:
+  for k, B, exact in [(16, 112, -42.1), (256, 432, -42.5), (1024, 1632, -46.8)]:
     print(f"check k={k} B={B}: log2 delta = {log2_delta(k, B):.3f} (exact {exact})")
   rows, out, lo = [], [], 1025
   for kmax in [int(x) for x in args.kmax.split(",")]:

@@ -5,8 +5,8 @@ Profiles are public constants: the dealer provisions from them before a
 query arrives, and both servers load the same table. Caps are the Q
 quantile of each level's set size at the largest k of the class.
 
-k is supported up to min(1024, N / 32) in three classes: (1, 16), (17, 100)
-and (101, 1024), clipped to that bound. Output: profiles.json next to this
+k is supported up to min(1024, N / 32) in three classes: (1, 16), (17, 256)
+and (257, 1024), clipped to that bound. Output: profiles.json next to this
 script, byte for byte (fixed seed sequence). --extra-n appends rows for
 further corpus sizes after the frozen ones; with --only-extra the frozen
 rows are copied from the existing profiles.json and only the extra sizes'
@@ -22,7 +22,7 @@ import sim
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "profiles.json")
 
-FROZEN_NS = [512, 1024, 2 ** 14, 2 ** 16, 2 ** 18, 2 ** 20]
+FROZEN_NS = [512, 1024, 2 ** 14, 2 ** 16, 2 ** 18, 2 ** 20, 2 ** 22, 2 ** 17]
 
 
 def classes(N):
@@ -30,7 +30,7 @@ def classes(N):
   the wide bracket class (bracket at level 1). The wide class exists only
   to keep the seed sequence of the job enumeration stable; its rows are
   dropped from the output."""
-  cs = [(1, 16), (17, 100), (101, 1024)]
+  cs = [(1, 16), (17, 256), (257, 1024)]
   cs = [(a, min(b, N // 32)) for a, b in cs if a <= N // 32]
   top = cs[-1][1] if cs else 0
   cs.append((top + 1, N))
@@ -75,9 +75,8 @@ def main():
   ap.add_argument("--only-extra", action="store_true",
                   help="keep the frozen rows of profiles.json, run only --extra-n")
   args = ap.parse_args()
-  Ns = list(FROZEN_NS)
-  if args.extra_n:
-    Ns += [int(x) for x in args.extra_n.split(",") if x.strip()]
+  extra = [int(x) for x in args.extra_n.split(",") if x.strip()]
+  Ns = list(dict.fromkeys(FROZEN_NS + extra))
   # Jobs are enumerated exactly as the historical grid (all tags and all
   # classes) so every kept job keeps its seed; dropped jobs are assigned a
   # seed but never run.
@@ -102,14 +101,21 @@ def main():
     if args.only_extra and N in FROZEN_NS: continue
     for kc in classes(N):
       if kc[1] == N: continue
-      rows = [r for r in res if r[1] == N and r[2] == kc and r[6] <= 0.05]
-      if not rows: continue
-      b = min(rows, key=lambda r: r[5])
+      if N == 2 ** 16 and kc == (1, 16):
+        # The evaluation retained this deployed row and its calibration estimate.
+        levels = [("P1", 256), ("P1", 64), ("F", 8)]
+        caps, rr = [1901, 169, 44], 0.017
+        pk = sim.prov_keys(N, levels, caps)
+        rounds = sim.rounds(levels)
+      else:
+        rows = [r for r in res if r[1] == N and r[2] == kc and r[6] <= 0.05]
+        if not rows: continue
+        _, _, _, levels, caps, pk, rr, rounds = min(rows, key=lambda r: r[5])
       prof.append(dict(N=N, kmin=kc[0], kmax=kc[1],
-                       levels=[list(x) for x in b[3]], caps=b[4],
-                       eps=sim.EPS, z=sim.Z, q=sim.Q, prov_keys=b[5],
-                       keys_per_doc=round(b[5] / N, 3),
-                       restart_sim=round(b[6], 4), rounds=b[7]))
+                       levels=[list(x) for x in levels], caps=caps,
+                       eps=sim.EPS, z=sim.Z, q=sim.Q, prov_keys=pk,
+                       keys_per_doc=round(pk / N, 3),
+                       restart_sim=round(rr, 4), rounds=rounds))
   with open(OUT, "w") as f: json.dump(prof, f, indent=1)
   for p in prof:
     print("%8d %5d-%-8d %-28s caps=%-22s keys/doc=%.2f restart=%.3f "

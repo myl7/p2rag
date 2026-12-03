@@ -193,7 +193,7 @@ def main():
   ctrials = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
   etrials = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
   Ns = [2 ** 18, 2 ** 20, 2 ** 22, 5233329]
-  kclasses = [(1, 16), (17, 100), (101, 1024)]
+  kclasses = [(1, 16), (17, 256), (257, 1024)]
   jobs = []
   seed = 7
   for N in Ns:

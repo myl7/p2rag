@@ -531,8 +531,10 @@ void TestProfiles() {
         CHECK(e.kmin >= 1 && e.kmax <= e.N);
         // Small-k classes stay within min(1024, N/32); the large-k classes
         // are doubling classes (2^j + 1, 2^(j+1)) up to N/4.
-        if (e.kmax <= 1024) CHECK(e.kmax <= (e.N / 32 > 1024 ? 1024 : e.N / 32));
-        else CHECK(e.kmax <= e.N / 4 && (e.kmax & (e.kmax - 1)) == 0 && e.kmin == e.kmax / 2 + 1);
+        // A class above min(1024, N/32) is a large-k class, e.g., (513, 1024)
+        // for N = 2^14.
+        if (e.kmax > (e.N / 32 > 1024 ? 1024 : e.N / 32))
+            CHECK(e.kmax <= e.N / 4 && (e.kmax & (e.kmax - 1)) == 0 && e.kmin == e.kmax / 2 + 1);
         CHECK(e.caps[0] <= e.N);
         // Each level's input capacity holds its sample (the dealer refuses
         // a row that breaks this).
@@ -681,7 +683,7 @@ bool RunE2e(const E2eCtx &ctx, uint32_t N, uint32_t k,
         return false;
     }
     const uint64_t *X2 =
-        MapFile(DealerPrivateDir(ctx.setup_dir) + "/X.bin", (size_t)N * kEmbdim * 8);
+        MapFile(OwnerPrivateDir(ctx.setup_dir) + "/X.bin", (size_t)N * kEmbdim * 8);
     std::vector<uint8_t> want = PlainTopK(X2, p.data(), N, kEmbdim, k);
     int bad = 0;
     for (uint32_t j = 0; j < N; j++) bad += got[j] != want[j];
@@ -822,16 +824,16 @@ void TestDealerSecrets() {
     int bad = 0;
 
     // Layout: who holds what.
-    const std::vector<std::string> want_root = {"dealer", "public.bin", "s0", "s1"};
+    const std::vector<std::string> want_root = {"dealer", "owner", "public.bin", "s0", "s1"};
     const std::vector<std::string> want_srv = {"B.bin", "E.bin", "K.bin", "q0a0.bin", "store.bin"};
-    const std::vector<std::string> want_dealer = {"X.bin", "dealer.bin"};
+    const std::vector<std::string> want_dealer = {"dealer.bin"};
     bad += DirEntries(dir) != want_root;
     bad += DirEntries(ServerDir(dir, 0)) != want_srv;
     bad += DirEntries(ServerDir(dir, 1)) != want_srv;
     bad += DirEntries(DealerPrivateDir(dir)) != want_dealer;
 
     // No server-readable file contains a dealer seed (16-byte search).
-    const uint8_t *seeds[5] = {seed, sec.master, sec.seed_x, sec.seed_b0, sec.seed_b1};
+    const uint8_t *seeds[3] = {seed, sec.seed_b0, sec.seed_b1};
     std::vector<std::string> files = {PublicMetaPath(dir)};
     for (int pr = 0; pr < 2; pr++)
         for (const std::string &f : want_srv) files.push_back(ServerDir(dir, pr) + "/" + f);
@@ -1635,8 +1637,7 @@ void TestServeE2E() {
         bool ok = RunServeN(
             same, 2, UINT64_MAX, 2,
             [&](std::vector<UserSide> &us) {
-                const std::string xd =
-                    ReadFileBytes(dir + "/dealer/X.bin", (size_t)N * kEmbdim * 8);
+                const std::string xd = ReadFileBytes(dir + "/owner/X.bin", (size_t)N * kEmbdim * 8);
                 const std::vector<uint8_t> want =
                     PlainTopK((const uint64_t *)xd.data(), honest.data(), N, kEmbdim, 16);
                 std::vector<uint8_t> req[2][2];  // [user][server]
@@ -2058,7 +2059,7 @@ void TestOwnerImport() {
         PrfStream::DeriveKey(seed, 9, perm_seed);
         RandomPermutation(N, perm_seed, &pi);
     }
-    const uint64_t *X2 = MapFile(DealerPrivateDir(dir) + "/X.bin", (size_t)N * kEmbdim * 8);
+    const uint64_t *X2 = MapFile(OwnerPrivateDir(dir) + "/X.bin", (size_t)N * kEmbdim * 8);
     int bad = 0;
 #pragma omp parallel for reduction(+ : bad)
     for (int64_t j = 0; j < (int64_t)N; j++) {
@@ -2072,7 +2073,7 @@ void TestOwnerImport() {
     // Owner map: j -> the source id.
     {
         std::string map =
-            ReadFileBytes(DealerPrivateDir(dir) + "/owner_map.jsonl", (size_t)64 << 20);
+            ReadFileBytes(OwnerPrivateDir(dir) + "/owner_map.jsonl", (size_t)64 << 20);
         size_t line = 0;
         int map_bad = 0;
         for (uint32_t j = 0; j < N; j++) {
@@ -2226,7 +2227,7 @@ void TestPirFetch() {
         // At N = 2^14 the server splits every bucket of more than 100
         // slots into segments (an uneven last one included).
         g_pir_answer_seg = N == (1u << 14) ? 100 : 2048;
-        for (uint32_t k : {1u, 16u, 17u, 100u, 101u, kmax}) {
+        for (uint32_t k : {1u, 16u, 17u, 256u, 257u, kmax}) {
             QueryParams qp = QueryParams::FromProfile(N, k);
             uint8_t qseed[16];
             PrfStream(seed).Bytes((uint64_t)(N + k) * 16, 16, qseed);
@@ -2271,7 +2272,7 @@ void TestPirFetch() {
         if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
     }
     CHECK(bad == 0);
-    printf("pir fetch (N=2^14,2^16; k=1,16,17,100,101,kmax): %d failures -> %s\n", bad,
+    printf("pir fetch (N=2^14,2^16; k=1,16,17,256,257,kmax): %d failures -> %s\n", bad,
         bad == 0 ? "ok" : "FAIL");
 }
 
@@ -2357,7 +2358,7 @@ void TestLargeK() {
 // most non-empty buckets unused (a uniform dummy position); every fetched
 // document still decrypts and the request has the IT-PIR shape.
 void TestPirEmptyBuckets() {
-    const uint32_t N = 256, L = 256, k = 101;
+    const uint32_t N = 64, L = 256, k = 17;
     char tmpl[] = "/dev/shm/p2rag-impl-pire-XXXXXX";
     std::string dir = mkdtemp(tmpl);
     uint8_t seed[16] = {53, 53, 53, 53};
@@ -2392,7 +2393,7 @@ void TestPirEmptyBuckets() {
     }
     const bool ok = empty > lay.B / 2 && size_ok && fails == 0;
     CHECK(ok);
-    printf("pir empty buckets (N=256, B=%u, %u empty): %d failures -> %s\n", lay.B, empty, fails,
+    printf("pir empty buckets (N=%u, B=%u, %u empty): %d failures -> %s\n", N, lay.B, empty, fails,
         ok ? "ok" : "FAIL");
     std::string cmd = "rm -rf " + dir;
     if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup failed\n");
@@ -2479,7 +2480,7 @@ bool RefAugment(uint32_t idx, const std::vector<uint32_t> &cand, std::vector<uin
 void TestPirPlaceLinear() {
     std::mt19937_64 rng(77);
     int diffs = 0, cases = 0;
-    for (uint32_t k : {16u, 100u, 1024u, 5000u})
+    for (uint32_t k : {16u, 256u, 1024u, 5000u})
         for (uint32_t B : {k, PirBucketsFor(std::min(k, 1024u)) * (k > 1024 ? 5 : 1)})
             for (int rep = 0; rep < 5; rep++) {
                 std::vector<uint32_t> idx(k), cand((size_t)k * 3);
@@ -3012,7 +3013,7 @@ void TestRestartHarness() {
                 if (positions[0] != positions[1] || payload[0].size() != (size_t)k * 4) wrong++;
                 else {
                     const uint64_t *X2 =
-                        MapFile(DealerPrivateDir(sdir_env) + "/X.bin", (size_t)N * kEmbdim * 8);
+                        MapFile(OwnerPrivateDir(sdir_env) + "/X.bin", (size_t)N * kEmbdim * 8);
                     std::vector<uint8_t> got(N, 0);
                     for (uint32_t i = 0; i < k; i++) {
                         uint64_t idx = payload[0][i * 4 + 1] + payload[1][i * 4 + 1];

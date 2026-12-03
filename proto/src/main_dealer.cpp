@@ -1,5 +1,4 @@
-// Dealer binary: corpus setup, data-owner import, and per-query material
-// generation.
+// Dealer preprocessing, with combined setup/import commands for tests.
 
 #include <sys/stat.h>
 
@@ -21,22 +20,32 @@ static void Hex16(const uint8_t s[16]) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-            "usage: p2rag_dealer setup --dir D --N N [--m 1024] [--ties 1] "
+            "usage: p2rag_dealer prepare --dir D --owner-mask F --N N [--m 1024] "
+            "[--L 512] [--seed hex32|auto]\n"
+            "       p2rag_dealer setup --dir D --N N [--m 1024] [--ties 1] "
             "[--L 512] [--seed hex32|auto]\n"
             "       p2rag_dealer import --dir D --emb F --docs F --L bytes "
             "[--truncate] [--seed hex32|auto]\n"
-            "       p2rag_dealer material --dir D [--out O] --N N --k K [--queries Q] "
-            "[--attempts A] [--qid-start S] [--seed hex32|auto] [--profile-file F]\n"
-            "setup/import write D/public.bin (public parameters), D/s0 and D/s1 (each\n"
-            "server's own files) and D/dealer (dealer-private: seeds, X.bin,\n"
-            "owner_map.jsonl; never given to a server). --L must be a multiple of 16.\n"
+            "       p2rag_dealer material --dir D [--out O] --N N --k K [--queries "
+            "Q] "
+            "[--attempts A] [--qid-start S] [--seed hex32|auto] [--profile-file "
+            "F]\n"
+            "prepare writes a new D with public parameters, B shares and B-only "
+            "secrets.\n"
+            "F contains public parameters and both B seeds, for the owner only.\n"
+            "run p2rag_owner separately with its own seed to prepare the corpus.\n"
+            "setup/import are combined test helpers and write owner secrets under "
+            "D/owner.\n"
+            "--L must be a multiple of 16.\n"
             "import reads float32 embeddings (.npy or raw P2RF) and JSONL "
             "documents,\npermutes the corpus, quantizes, and writes the "
             "shares, keys and ciphertext store. "
             "Re-encrypting a document after an update must draw a new K_j "
             "(the\nnonce is public and fixed per index).\n"
-            "material reads D and writes O/s0/q<qid>a<att>.bin and O/s1/... (O defaults\n"
-            "to D); --seed is the material master seed, and a qid is never reused under\n"
+            "material reads D and writes O/s0/q<qid>a<att>.bin and O/s1/... (O "
+            "defaults\n"
+            "to D); --seed is the material master seed, and a qid is never reused "
+            "under\n"
             "one seed.\n");
         return 1;
     }
@@ -46,7 +55,19 @@ int main(int argc, char **argv) {
     // must load the same file).
     const std::string profile_file = ArgStr(argc, argv, "--profile-file", "");
     if (!profile_file.empty()) LoadProfileFile(profile_file.c_str());
-    if (strcmp(argv[1], "setup") == 0) {
+    if (strcmp(argv[1], "prepare") == 0) {
+        const std::string dir = ArgStr(argc, argv, "--dir", "");
+        const std::string mask = ArgStr(argc, argv, "--owner-mask", "");
+        const uint32_t N = (uint32_t)ArgInt(argc, argv, "--N", 0);
+        const uint32_t m = (uint32_t)ArgInt(argc, argv, "--m", kEmbdim);
+        const uint32_t L = (uint32_t)ArgInt(argc, argv, "--L", 512);
+        if (dir.empty() || mask.empty() || N == 0 || m == 0) {
+            fprintf(stderr, "prepare needs --dir --owner-mask --N and nonzero --m\n");
+            return 1;
+        }
+        DealerPrepare(dir, mask, N, m, L, seed);
+        printf("dealer prepare done N=%u m=%u L=%u\n", N, m, L);
+    } else if (strcmp(argv[1], "setup") == 0) {
         std::string dir = ArgStr(argc, argv, "--dir", "");
         uint32_t N = (uint32_t)ArgInt(argc, argv, "--N", 0);
         uint32_t m = (uint32_t)ArgInt(argc, argv, "--m", kEmbdim);

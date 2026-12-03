@@ -110,6 +110,14 @@ def f6_cross(args):
         setup = {}
         for h in (a, b):
             d = f"{h.root}/setup/F6X_N{N}"
+            if h.run(f"(test -f {d}/dealer/X.bin || "
+                     f"test -f {d}/dealer/owner_map.jsonl || "
+                     f"(test -f {d}/dealer/dealer.bin && "
+                     f"test $(wc -c < {d}/dealer/dealer.bin) -ne 36) || "
+                     f"(test -f {d}/public.bin && test ! -f {d}/owner/X.bin)) && "
+                     "echo legacy").stdout.strip() == "legacy":
+                raise RuntimeError(f"legacy or incomplete setup on {h.name}: {d}; "
+                                   "keep it private and select a fresh setup directory")
             if h.run(f"test -f {d}/s1/K.bin && echo y").stdout.strip() != "y":
                 r = h.run(f"rm -rf {d}; mkdir -p {h.root}/setup; "
                           f"OMP_NUM_THREADS=32 /usr/bin/time -f "
@@ -244,7 +252,7 @@ def main():
             cmdu = (f"{ADIR}/build/proto/p2rag_user --port0 {port_u0} "
                     f"--host1 {b_ip} --port1 {port_u1} "
                     f"--queries {args.queries} --N {N} "
-                    f"--x-file {SETUP}/N{N}_crossA/dealer/X.bin "
+                    f"--x-file {SETUP}/N{N}_crossA/owner/X.bin "
                     f"--out /tmp/{tag}_user.jsonl")
 
             p0 = subprocess.Popen(["ssh", A, cmd0], stdout=subprocess.PIPE,

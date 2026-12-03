@@ -21,8 +21,8 @@ Differences, both forced by large k:
 - A shape whose level input capacity is below the next level's sample size
   is dropped (the dealer refuses it; the small-k grid never produced one).
 
-Classes: (2^j + 1, 2^(j+1)) for 2^(j+1) from 2048 up to KMAX[N] (N/4 at
-2^20, N/32 at 2^22). The frozen rows of profiles.json are not touched;
+Classes: (2^j + 1, 2^(j+1)) for 2^(j+1) from 2 min(1024, N/32) up to
+KMAX[N] (N/4 at 2^14, 2^17 and 2^20, N/32 at 2^22). The frozen rows of profiles.json are not touched;
 gen_profiles.py appends these rows after them. Output: profiles_largek.json
 next to this script (fixed seeds, byte for byte reproducible).
 """
@@ -36,12 +36,15 @@ import sim
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "profiles_largek.json")
 
-KMAX = {2 ** 20: 2 ** 18, 2 ** 22: 2 ** 17}
+KMAX = {2 ** 20: 2 ** 18, 2 ** 22: 2 ** 17, 2 ** 14: 2 ** 12, 2 ** 17: 2 ** 15}
 SCREEN = 24
 
 
 def classes(N):
-  out, lo, hi = [], 1025, 2048
+  # Doubling classes start above the small-k range min(1024, N/32), so
+  # N = 2^14 (small-k range up to 512) starts with (513, 1024).
+  top = min(1024, N // 32)
+  out, lo, hi = [], top + 1, 2 * top
   while hi <= KMAX[N]:
     out.append((lo, hi))
     lo, hi = hi + 1, 2 * hi
@@ -86,6 +89,7 @@ def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--ns", default="1048576,4194304")
   ap.add_argument("--procs", type=int, default=max(1, mp.cpu_count() - 1))
+  ap.add_argument("--out", default=OUT)
   args = ap.parse_args()
   Ns = [int(x) for x in args.ns.split(",")]
   jobs, seed = [], 900000
@@ -119,7 +123,7 @@ def main():
                        eps=sim.EPS, z=sim.Z, q=sim.Q, prov_keys=b[4],
                        keys_per_doc=round(b[4] / N, 3),
                        restart_sim=round(b[5], 4), rounds=b[6]))
-  with open(OUT, "w") as f: json.dump(prof, f, indent=1)
+  with open(args.out, "w") as f: json.dump(prof, f, indent=1)
   for p in prof:
     print("%8d %7d-%-7d %-28s caps=%-26s keys/doc=%.2f restart=%.3f "
           "rounds=%d" % (p["N"], p["kmin"], p["kmax"],

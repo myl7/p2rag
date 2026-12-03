@@ -43,8 +43,8 @@ The DCF is [myl7/fss](https://github.com/myl7/fss) release 1.3.0
 - `src/query.{h,cpp}` — the server side of one query (validity gate, dot
   product, shuffle, selection levels, final stage, payload, and the
   serving session over all user connections).
-- `src/main_dealer.cpp`, `main_server.cpp`, `main_user.cpp` — the binaries
-  `p2rag_dealer` (setup / import / material), `p2rag_server`, `p2rag_user`.
+- `src/main_dealer.cpp`, `main_owner.cpp`, `main_server.cpp`, `main_user.cpp` — the binaries
+  `p2rag_dealer` (prepare / material, plus combined test helpers), `p2rag_owner` (setup / import), `p2rag_server`, `p2rag_user`.
 - `src/main_probe.cpp` — `p2rag_probe`: RTT (median of 1000 one-byte
   ping-pongs) and bandwidth (64 MiB each way) of a link over the transport.
 - `src/tests.cpp` — unit + e2e tests (`p2rag_test`), including the
@@ -119,13 +119,23 @@ from environment variables via `scripts/tie_harness.sh` and
 ## Running one query by hand
 
 ```
-D=/dev/shm/p2rag-impl-demo
-M=/dev/shm/p2rag-impl-demo-mat
-./build/proto/p2rag_dealer setup    --dir $D --N 16384 --seed <32 hex>
+R=/dev/shm/p2rag-demo-dealer
+D=/dev/shm/p2rag-demo-owner
+M=/dev/shm/p2rag-demo-mat
+C=/dev/shm/p2rag-owner-mask.bin
+# Dealer invocation. R and C must not already exist.
+./build/proto/p2rag_dealer prepare --dir $R --owner-mask $C --N 16384 --seed auto
+# Transfer C privately to the honest owner. Run the next command on the owner host.
+# D must not already exist. The owner draws its seed independently.
+./build/proto/p2rag_owner setup --dir $D --mask $C --seed auto
+# Deploy each B share only with that server's owner-generated files.
+# These copies illustrate the local demo. Across hosts, transfer only the named B.bin.
+cp $R/s0/B.bin $D/s0/B.bin
+cp $R/s1/B.bin $D/s1/B.bin
 # Material for the next qid: the larger of the servers' durable marks
 # (0 on a fresh setup), under a fresh material seed every time.
 Q=$(cat $D/s0/qid_mark $D/s1/qid_mark 2>/dev/null | sort -n | tail -1)
-./build/proto/p2rag_dealer material --dir $D --out $M --N 16384 --k 16 \
+./build/proto/p2rag_dealer material --dir $R --out $M --N 16384 --k 16 \
     --queries 1 --attempts 2 --qid-start ${Q:-0} --seed auto
 # S0 (NUMA node 0)
 numactl --cpunodebind=0 --membind=0 ./build/proto/p2rag_server \
@@ -139,17 +149,38 @@ numactl --cpunodebind=1 --membind=1 ./build/proto/p2rag_server \
     --peer-host 127.0.0.1 --peer-port 24680 --user-port 24682 \
     --threads 36 --delay-ns 500000 --out /tmp/s1.jsonl &
 ./build/proto/p2rag_user --port0 24681 --port1 24682 --queries 1 \
-    --N 16384 --k 16 --x-file $D/dealer/X.bin --public $D/public.bin
+    --N 16384 --k 16 --x-file $D/owner/X.bin --public $D/public.bin
 ```
 
-Setup writes three parts: `public.bin` (N, m, doc_len, the PIR bucket
-salt, the fixed AES keys of the DCF/DPF PRG), `s0/` and `s1/` (each
-server's own E, B share, K shares and ciphertext store), and `dealer/`
-(dealer-private: the seeds, the plaintext corpus `X.bin`,
-`owner_map.jsonl`). A server is given only the public file and its own
-directories; no server binary opens `dealer/`. The user reads `X.bin` only
-in test mode, through `--x-file`. The document length `--L` must be a
-multiple of 16 bytes and at most 2^36 - 32.
+The dealer writes only public parameters, each server's B share, and `R/dealer/dealer.bin`, which contains the two B seeds.
+The exported capability C contains the same public parameters followed by those seeds and has mode 0600.
+It goes only to the honest owner over a private authenticated channel.
+The owner does not read the dealer directory.
+The owner's separate invocation computes E = X - B and writes each server's E, document-key shares and ciphertext store under D.
+The owner keeps its independent seed in `D/owner/seed.bin`, the plaintext corpus in `D/owner/X.bin`, and the import map in `D/owner/owner_map.jsonl`.
+The owner directory has mode 0700.
+Both B seeds reconstruct the mask, so neither server may receive C or `dealer.bin`.
+A server receives only public.bin, its own B share from R, and its own files from D.
+The user reads X.bin only in test mode through `--x-file`.
+The document length `--L` must be a multiple of 16 bytes and at most 2^36 - 32.
+
+For real documents, replace the owner's synthetic setup command with `p2rag_owner import --dir D --mask C --emb F --docs F [--truncate] --seed auto`.
+The capability fixes N, m and L, and the import rejects an embedding shape that disagrees.
+The owner permutes and quantizes the corpus before writing the shares.
+Re-encrypting an updated document requires a fresh K_j.
+
+The old `p2rag_dealer setup/import` commands remain combined test helpers for the existing measurement scripts.
+They use one process and one caller-supplied seed, and place owner-sensitive outputs in `owner/`.
+They do not establish owner/dealer process separation.
+The recorded experiments used the earlier combined setup, and their query measurements have not been rerun.
+The split preparation leaves the server files' format and query processing unchanged.
+Historical setup trees with a 72-byte dealer.bin or plaintext under dealer/ remain sensitive.
+The new material loader rejects the old dealer.bin format, and setup scripts reject detectable legacy layouts.
+Keep old trees private and select a new setup directory when regenerating them.
+Do not move an old dealer directory to a deployment under the assumption that it contains only B seeds.
+
+Run `node proto/scripts/check_owner_setup.mjs ./build/proto/p2rag_dealer ./build/proto/p2rag_owner` for the focused two-process setup/import checks.
+The check reconstructs X from E and B, decrypts imported documents from the key shares, verifies that owner work leaves dealer files unchanged, and checks legacy-format rejection.
 
 `--delay-ns` is the one-way shim delay of the server-server link;
 `--bw-bytes-per-s` its bandwidth (0 = unlimited); `--user-delay-ns` and
@@ -200,11 +231,7 @@ reconstructed composite key w. `--q-file` takes query embeddings (float32
 rows, .npy or raw) instead of generating random queries. With `--public`
 the user fetches the k returned documents by a two-server IT-PIR batch
 after each accepted query; a batch is answered once per query (bound to
-its qid) and never after a reject or a failure. Import a real corpus with
-`p2rag_dealer import --dir D --emb F --docs F --L bytes` (JSONL documents;
-the corpus is permuted and quantized; `dealer/owner_map.jsonl` maps the
-released index to the source id; re-encrypting an updated document needs
-a fresh K_j). The user verifies the returned selection against the
+its qid) and never after a reject or a failure. Import real documents with the separate owner command above. The user verifies the returned selection against the
 plaintext composite-key top-k and exits 1 on any mismatch or reject, 3 when
 the only problem is a restart failure. Supported k is 1 to min(1024, N/32);
 anything else is rejected at the dealer and at both servers. Each query's
@@ -233,3 +260,4 @@ cmake --build build -j                             # rebuild the table in
 
 Without `--extra-n`, `make_profiles.py` reproduces
 `profiles/profiles.json` byte for byte (fixed seed sequence).
+The generator retains the deployed row for `N = 65536`, `k = 1..16` used in the measurements.

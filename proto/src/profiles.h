@@ -20,9 +20,9 @@ namespace p2rag {
 enum SelLevelType { kLvlP1 = 0, kLvlP2 = 1, kLvlF = 2 };
 
 // One row of the table. Supported k: 1 to min(1024, N/32) in the three
-// classes (1,16), (17,100), (101,1024) clipped to that bound, plus the
+// classes (1,16), (17,256), (257,1024) clipped to that bound, plus the
 // large-k rows (proto/profiles/profiles_largek.json): the doubling classes
-// (2^j + 1, 2^(j+1)) from 1025 up to N/4 at N = 2^20 and N/32 at 2^22.
+// (2^j + 1, 2^(j+1)) beyond that bound at selected corpus sizes.
 struct SelProfileEntry {
     uint32_t N, kmin, kmax;
     int type[3];

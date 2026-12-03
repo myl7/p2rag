@@ -1,4 +1,4 @@
-// Trusted dealer: corpus setup and per-attempt material generation.
+// Dealer preprocessing and honest-owner corpus setup.
 
 #include "dealer.h"
 
@@ -23,14 +23,15 @@ namespace p2rag {
 namespace {
 
 constexpr uint32_t kPublicMagic = 0x42503250;  // "P2PB"
-constexpr uint32_t kDealerMagic = 0x53443250;  // "P2DS"
+constexpr uint32_t kDealerMagic = 0x32443250;  // "P2D2"
 constexpr size_t kPublicBytes = 100;
-constexpr size_t kDealerBytes = 72;
+constexpr size_t kDealerBytes = 36;
+constexpr size_t kOwnerMaskBytes = kPublicBytes + 32;
 // Words per shuffled element: composite key, index, K0, K1.
 constexpr size_t kElemWords = 4;
 
-// Every derivation label of the dealer, in one table. Setup labels are
-// applied to the master seed, query labels to the attempt seed; each pool
+// Every derivation label for setup and material generation. Setup labels
+// use the corresponding owner or dealer seed, query labels the attempt seed; each pool
 // and each share split has its own label, so no two of them ever read the
 // same stream.
 enum DealerLabel : uint32_t {
@@ -284,18 +285,22 @@ void WriteDealerSecrets(const std::string &dir, const DealerSecrets &sec) {
     std::vector<uint8_t> buf(kDealerBytes, 0);
     uint32_t magic = kDealerMagic;
     memcpy(buf.data(), &magic, 4);
-    memcpy(buf.data() + 4, &sec.ties, 4);
-    memcpy(buf.data() + 8, sec.master, 16);
-    memcpy(buf.data() + 24, sec.seed_x, 16);
-    memcpy(buf.data() + 40, sec.seed_b0, 16);
-    memcpy(buf.data() + 56, sec.seed_b1, 16);
+    memcpy(buf.data() + 4, sec.seed_b0, 16);
+    memcpy(buf.data() + 20, sec.seed_b1, 16);
     WriteFileBytes(DealerPrivateDir(dir) + "/dealer.bin", buf.data(), buf.size());
 }
 
-// Creates the setup layout and derives both parameter sets from the master
-// seed.
-void InitSetup(const std::string &dir, uint32_t N, uint32_t m, uint32_t ties, uint32_t doc_len,
+// Derives only public parameters and B seeds from the dealer seed.
+void InitSetup(const std::string &dir, uint32_t N, uint32_t m, uint32_t doc_len,
     const uint8_t seed[16], SetupMeta *meta, DealerSecrets *sec) {
+    if (access((DealerPrivateDir(dir) + "/X.bin").c_str(), F_OK) == 0 ||
+        access((DealerPrivateDir(dir) + "/owner_map.jsonl").c_str(), F_OK) == 0) {
+        fprintf(stderr,
+            "legacy setup at %s contains owner data; keep it private and "
+            "create a fresh setup directory\n",
+            dir.c_str());
+        exit(1);
+    }
     mkdir(dir.c_str(), 0755);
     mkdir(ServerDir(dir, 0).c_str(), 0755);
     mkdir(ServerDir(dir, 1).c_str(), 0755);
@@ -307,11 +312,8 @@ void InitSetup(const std::string &dir, uint32_t N, uint32_t m, uint32_t ties, ui
     Derive(seed, kLblPrgState, prg_seed);
     PrfStream(prg_seed).Bytes(0, 64, meta->prg_state);
     Derive(seed, kLblPirSalt, meta->pir_salt);
-    memcpy(sec->master, seed, 16);
-    Derive(seed, kLblSeedX, sec->seed_x);
     Derive(seed, kLblSeedB0, sec->seed_b0);
     Derive(seed, kLblSeedB1, sec->seed_b1);
-    sec->ties = ties;
     WritePublicMeta(dir, *meta);
     WriteDealerSecrets(dir, *sec);
 }
@@ -362,6 +364,10 @@ std::string DealerPrivateDir(const std::string &root) {
     return root + "/dealer";
 }
 
+std::string OwnerPrivateDir(const std::string &root) {
+    return root + "/owner";
+}
+
 void EnsureDcfInit(const SetupMeta &meta) {
     static bool done = false;
     if (!done) {
@@ -398,11 +404,8 @@ DealerSecrets LoadDealerSecrets(const std::string &root) {
         exit(1);
     }
     DealerSecrets sec;
-    memcpy(&sec.ties, data.data() + 4, 4);
-    memcpy(sec.master, data.data() + 8, 16);
-    memcpy(sec.seed_x, data.data() + 24, 16);
-    memcpy(sec.seed_b0, data.data() + 40, 16);
-    memcpy(sec.seed_b1, data.data() + 56, 16);
+    memcpy(sec.seed_b0, data.data() + 4, 16);
+    memcpy(sec.seed_b1, data.data() + 20, 16);
     return sec;
 }
 
@@ -410,15 +413,15 @@ void RandomPermutation(uint32_t n, const uint8_t seed[16], std::vector<uint32_t>
     RandPerm(n, seed, pi);
 }
 
-// Writes dealer/X.bin and the per-server E/B share files from a row
+// Writes owner/X.bin and the per-server E files from a row
 // source, chunked: the full X never needs to live in RAM at once.
 void WriteShareFiles(const std::string &dir, const SetupMeta &meta, const DealerSecrets &sec,
     const std::function<void(uint32_t, uint64_t *)> &row_of) {
     const uint32_t N = meta.par.N, m = meta.par.m;
-    const std::string paths[5] = {DealerPrivateDir(dir) + "/X.bin", ServerDir(dir, 0) + "/E.bin",
-        ServerDir(dir, 1) + "/E.bin", ServerDir(dir, 0) + "/B.bin", ServerDir(dir, 1) + "/B.bin"};
-    int fds[5];
-    for (int i = 0; i < 5; i++) {
+    const std::string paths[3] = {OwnerPrivateDir(dir) + "/X.bin", ServerDir(dir, 0) + "/E.bin",
+        ServerDir(dir, 1) + "/E.bin"};
+    int fds[3];
+    for (int i = 0; i < 3; i++) {
         const std::string &p = paths[i];
         fds[i] = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fds[i] < 0) {
@@ -451,12 +454,10 @@ void WriteShareFiles(const std::string &dir, const SetupMeta &meta, const Dealer
             rc = pwrite(fds[0], x.data(), words * 8, (off_t)(r0 * m * 8));
             rc = pwrite(fds[1], e.data(), words * 8, (off_t)(r0 * m * 8));
             rc = pwrite(fds[2], e.data(), words * 8, (off_t)(r0 * m * 8));
-            rc = pwrite(fds[3], b0.data(), words * 8, (off_t)(r0 * m * 8));
-            rc = pwrite(fds[4], b1.data(), words * 8, (off_t)(r0 * m * 8));
             (void)rc;
         }
     }
-    for (int i = 0; i < 5; i++) close(fds[i]);
+    for (int i = 0; i < 3; i++) close(fds[i]);
 }
 
 // Fresh 128-bit document keys K_j, written as word-wise additive shares,
@@ -548,16 +549,16 @@ void WriteKeysAndStore(const std::string &dir, const uint8_t seed[16], uint32_t 
     if (truncated_out) *truncated_out = truncated;
 }
 
-void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, uint32_t doc_len,
-    const uint8_t seed[16]) {
+void WriteSyntheticCorpus(const std::string &dir, const SetupMeta &meta, const DealerSecrets &sec,
+    int ties, const uint8_t seed[16]) {
+    const uint32_t N = meta.par.N, m = meta.par.m, doc_len = meta.doc_len;
     if (ties && N < 64) {
         fprintf(stderr, "tie mode needs N >= 64\n");
         exit(1);
     }
     CheckDocLen(doc_len);
-    SetupMeta meta;
-    DealerSecrets sec;
-    InitSetup(dir, N, m, (uint32_t)ties, doc_len, seed, &meta, &sec);
+    uint8_t seed_x[16];
+    Derive(seed, kLblSeedX, seed_x);
 
     // Tie modes: 1 = N/64 distinct (cyclic), 2 = N/16 distinct (cyclic),
     // 3 = every value exactly twice (pairs, doc = j/2).
@@ -565,19 +566,22 @@ void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, uint3
     WriteShareFiles(dir, meta, sec, [&](uint32_t j, uint64_t *x) {
         uint32_t doc = ties == 0 ? j : ties == 3 ? j / 2 : j % group;
         uint8_t rk[16];
-        PrfStream::DeriveKey(sec.seed_x, doc, rk);
+        PrfStream::DeriveKey(seed_x, doc, rk);
         GenQueryFixed(rk, m, x);
     });
     WriteKeysAndStore(dir, seed, N, doc_len, nullptr, false, nullptr);
 }
 
-void DealerImport(const std::string &dir, const std::string &emb_path, const std::string &docs_path,
-    uint32_t doc_len, bool truncate, const uint8_t seed[16], size_t *truncated_out) {
+void WriteImportedCorpus(const std::string &dir, const SetupMeta &meta, const DealerSecrets &sec,
+    const std::string &emb_path, const std::string &docs_path, bool truncate,
+    const uint8_t seed[16], size_t *truncated_out) {
+    const uint32_t doc_len = meta.doc_len;
     std::vector<float> emb;
     uint32_t n = 0, m = 0;
     if (!LoadFloatMatrix(emb_path, &emb, &n, &m)) exit(1);
-    if (m != kEmbdim) {
-        fprintf(stderr, "embedding width %u, want %u\n", m, kEmbdim);
+    if (m != meta.par.m || n != meta.par.N) {
+        fprintf(stderr, "embedding shape %u x %u does not match public %u x %u\n", n, m, meta.par.N,
+            meta.par.m);
         exit(1);
     }
     CheckDocLen(doc_len);
@@ -627,9 +631,6 @@ void DealerImport(const std::string &dir, const std::string &emb_path, const std
         QuantizeUnit(row.data(), m, &xq[(size_t)j * m]);
     }
 
-    SetupMeta meta;
-    DealerSecrets sec;
-    InitSetup(dir, N, m, 0, doc_len, seed, &meta, &sec);
     WriteShareFiles(dir, meta, sec,
         [&](uint32_t j, uint64_t *x) { memcpy(x, &xq[(size_t)j * m], (size_t)m * 8); });
     WriteKeysAndStore(
@@ -638,7 +639,7 @@ void DealerImport(const std::string &dir, const std::string &emb_path, const std
     // The data owner keeps the map from the released index to the source
     // id (written once at import; not read by the servers).
     {
-        FILE *f = fopen((DealerPrivateDir(dir) + "/owner_map.jsonl").c_str(), "w");
+        FILE *f = fopen((OwnerPrivateDir(dir) + "/owner_map.jsonl").c_str(), "w");
         if (f == nullptr) {
             fprintf(stderr, "cannot create owner map\n");
             exit(1);
@@ -647,6 +648,150 @@ void DealerImport(const std::string &dir, const std::string &emb_path, const std
             fprintf(f, "{\"j\":%u,\"id\":\"%s\"}\n", j, JsonEscape(docs[pi[j]].id).c_str());
         fclose(f);
     }
+}
+
+namespace {
+
+void InitOwner(const std::string &dir, const uint8_t seed[16]) {
+    mkdir(ServerDir(dir, 0).c_str(), 0755);
+    mkdir(ServerDir(dir, 1).c_str(), 0755);
+    mkdir(OwnerPrivateDir(dir).c_str(), 0700);
+    WriteFileBytes(OwnerPrivateDir(dir) + "/seed.bin", seed, 16);
+}
+
+void FreshDir(const std::string &dir) {
+    if (mkdir(dir.c_str(), 0700) != 0) {
+        fprintf(stderr, "output directory must be new: %s\n", dir.c_str());
+        exit(1);
+    }
+}
+
+void WriteBShares(const std::string &dir, const SetupMeta &meta, const DealerSecrets &sec) {
+    const size_t words = (size_t)meta.par.N * meta.par.m;
+    const uint8_t *seeds[2] = {sec.seed_b0, sec.seed_b1};
+    const size_t chunk = (size_t)128 * meta.par.m;
+    std::vector<uint64_t> buf(chunk);
+    for (int party = 0; party < 2; party++) {
+        const std::string path = ServerDir(dir, party) + "/B.bin";
+        FILE *f = fopen(path.c_str(), "wb");
+        if (!f) {
+            fprintf(stderr, "cannot create %s\n", path.c_str());
+            exit(1);
+        }
+        PrfStream stream(seeds[party]);
+        for (size_t start = 0; start < words; start += chunk) {
+            const size_t count = std::min(chunk, words - start);
+            stream.Bytes(start * 8, count * 8, (uint8_t *)buf.data());
+            if (fwrite(buf.data(), 8, count, f) != count) {
+                fprintf(stderr, "cannot write %s\n", path.c_str());
+                exit(1);
+            }
+        }
+        if (fclose(f) != 0) {
+            fprintf(stderr, "cannot close %s\n", path.c_str());
+            exit(1);
+        }
+    }
+}
+
+void ReadOwnerMask(const std::string &path, SetupMeta *meta, DealerSecrets *sec) {
+    const std::string data = ReadFileBytes(path, 4096);
+    uint32_t magic = 0;
+    if (data.size() >= 4) memcpy(&magic, data.data(), 4);
+    if (data.size() != kOwnerMaskBytes || magic != kPublicMagic) {
+        fprintf(stderr, "bad owner mask capability %s\n", path.c_str());
+        exit(1);
+    }
+    memcpy(&meta->par.N, data.data() + 4, 4);
+    memcpy(&meta->par.m, data.data() + 8, 4);
+    memcpy(&meta->doc_len, data.data() + 12, 4);
+    memcpy(meta->pir_salt, data.data() + 20, 16);
+    memcpy(meta->prg_state, data.data() + 36, 64);
+    memcpy(sec->seed_b0, data.data() + kPublicBytes, 16);
+    memcpy(sec->seed_b1, data.data() + kPublicBytes + 16, 16);
+    if (meta->par.N == 0 || meta->par.m == 0) {
+        fprintf(stderr, "owner mask capability has an empty corpus shape\n");
+        exit(1);
+    }
+    CheckDocLen(meta->doc_len);
+}
+
+}  // namespace
+
+void DealerPrepare(const std::string &dir, const std::string &owner_mask_path, uint32_t N,
+    uint32_t m, uint32_t doc_len, const uint8_t seed[16]) {
+    CheckDocLen(doc_len);
+    if (N == 0 || m == 0) {
+        fprintf(stderr, "corpus shape must be nonzero\n");
+        exit(1);
+    }
+    FreshDir(dir);
+    SetupMeta meta;
+    DealerSecrets sec;
+    InitSetup(dir, N, m, doc_len, seed, &meta, &sec);
+    WriteBShares(dir, meta, sec);
+    std::string mask = ReadFileBytes(PublicMetaPath(dir), kPublicBytes);
+    mask.append((const char *)sec.seed_b0, 16);
+    mask.append((const char *)sec.seed_b1, 16);
+    const int fd = open(owner_mask_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 || write(fd, mask.data(), mask.size()) != (ssize_t)mask.size()) {
+        fprintf(stderr, "cannot create owner mask capability %s\n", owner_mask_path.c_str());
+        exit(1);
+    }
+    if (close(fd) != 0) {
+        fprintf(stderr, "cannot close owner mask capability\n");
+        exit(1);
+    }
+}
+
+void OwnerSetup(
+    const std::string &dir, const std::string &owner_mask_path, int ties, const uint8_t seed[16]) {
+    SetupMeta meta;
+    DealerSecrets sec;
+    ReadOwnerMask(owner_mask_path, &meta, &sec);
+    FreshDir(dir);
+    InitOwner(dir, seed);
+    WritePublicMeta(dir, meta);
+    WriteSyntheticCorpus(dir, meta, sec, ties, seed);
+}
+
+void OwnerImport(const std::string &dir, const std::string &owner_mask_path,
+    const std::string &emb_path, const std::string &docs_path, bool truncate,
+    const uint8_t seed[16], size_t *truncated_out) {
+    SetupMeta meta;
+    DealerSecrets sec;
+    ReadOwnerMask(owner_mask_path, &meta, &sec);
+    FreshDir(dir);
+    InitOwner(dir, seed);
+    WritePublicMeta(dir, meta);
+    WriteImportedCorpus(dir, meta, sec, emb_path, docs_path, truncate, seed, truncated_out);
+}
+
+void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, uint32_t doc_len,
+    const uint8_t seed[16]) {
+    SetupMeta meta;
+    DealerSecrets sec;
+    InitSetup(dir, N, m, doc_len, seed, &meta, &sec);
+    InitOwner(dir, seed);
+    WriteBShares(dir, meta, sec);
+    WriteSyntheticCorpus(dir, meta, sec, ties, seed);
+}
+
+void DealerImport(const std::string &dir, const std::string &emb_path, const std::string &docs_path,
+    uint32_t doc_len, bool truncate, const uint8_t seed[16], size_t *truncated_out) {
+    std::vector<float> emb;
+    uint32_t N = 0, m = 0;
+    if (!LoadFloatMatrix(emb_path, &emb, &N, &m)) exit(1);
+    if (m != kEmbdim) {
+        fprintf(stderr, "embedding width %u, want %u\n", m, kEmbdim);
+        exit(1);
+    }
+    SetupMeta meta;
+    DealerSecrets sec;
+    InitSetup(dir, N, m, doc_len, seed, &meta, &sec);
+    InitOwner(dir, seed);
+    WriteBShares(dir, meta, sec);
+    WriteImportedCorpus(dir, meta, sec, emb_path, docs_path, truncate, seed, truncated_out);
 }
 
 void DealerMaterial(const std::string &setup_root, const std::string &out_root,

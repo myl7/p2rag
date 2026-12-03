@@ -1,5 +1,4 @@
-// Trusted dealer: offline generation of the shared corpus and per-query
-// correlated randomness. Untimed by the protocol.
+// Offline dealer preprocessing and honest-owner corpus preparation.
 //
 // Setup output, split by who may read it (root = the setup directory):
 // - root/public.bin: the public corpus parameters (N, m, doc_len, the PIR
@@ -8,10 +7,12 @@
 // - root/s<b>/: server b's own files only: E.bin (E = X - B, identical for
 //   both), B.bin (its share B^(b)), K.bin (its shares of the document keys
 //   K_j), store.bin (the ciphertexts, identical for both).
-// - root/dealer/: dealer-private: dealer.bin (master seed, X seed, both B
-//   seeds, tie mode), X.bin (the plaintext corpus), owner_map.jsonl. No
-//   server binary opens it; the user binary reads X.bin only in test mode
-//   through an explicit --x-file.
+// - dealer_root/dealer/dealer.bin: only the two B stream seeds.
+// - owner_root/owner/: owner seed, X.bin, and owner_map.jsonl.
+// The separate owner process receives a capability containing public
+// parameters and both B seeds. It writes E, key shares and ciphertexts.
+// The dealer writes B shares. Deploy each server with its own files from
+// both roots. The combined test helpers use one root with these subdirs.
 //
 // Per query: one material file per server per attempt (layout in
 // material.h), written to out_root/s<b>/. Every pool derives from an
@@ -43,18 +44,30 @@ struct SetupMeta {
 
 // The dealer-private setup secrets (root/dealer/dealer.bin).
 struct DealerSecrets {
-    uint8_t master[16];   // master seed of the setup
-    uint8_t seed_x[16];   // X seed (synthetic corpora)
     uint8_t seed_b0[16];  // stream seed of B^(0) (S0's share of B)
     uint8_t seed_b1[16];  // stream seed of B^(1)
-    uint32_t ties = 0;    // tie-stress mode of a synthetic corpus
 };
 
 // Paths of the setup layout.
 std::string PublicMetaPath(const std::string &root);        // root/public.bin
 std::string ServerDir(const std::string &root, int party);  // root/s<party>
 std::string DealerPrivateDir(const std::string &root);      // root/dealer
+std::string OwnerPrivateDir(const std::string &root);       // root/owner
 
+// Requires a fresh output directory. The capability is private to the
+// owner and dealer and must never be sent to either server.
+void DealerPrepare(const std::string &dir, const std::string &owner_mask_path, uint32_t N,
+    uint32_t m, uint32_t doc_len, const uint8_t seed[16]);
+
+// Each owner invocation uses its own seed, independent of the dealer.
+// dir must be fresh and distinct from the dealer output directory.
+void OwnerSetup(
+    const std::string &dir, const std::string &owner_mask_path, int ties, const uint8_t seed[16]);
+void OwnerImport(const std::string &dir, const std::string &owner_mask_path,
+    const std::string &emb_path, const std::string &docs_path, bool truncate,
+    const uint8_t seed[16], size_t *truncated_out);
+
+// Combined test helper. It uses one seed for dealer and owner processing.
 // Generates a synthetic corpus under `dir` (layout above; random texts of
 // length doc_len). ties mode: 0 = all distinct; 1 = N/64 distinct vectors
 // repeated ~64x; 2 = N/16 distinct ~16x; 3 = every value exactly twice.
@@ -63,12 +76,13 @@ std::string DealerPrivateDir(const std::string &root);      // root/dealer
 void DealerSetup(const std::string &dir, uint32_t N, uint32_t m, int ties, uint32_t doc_len,
     const uint8_t seed[16]);
 
+// Combined test helper. For a separated deployment use OwnerImport.
 // Data-owner corpus import: reads embeddings (float32 rows, .npy or raw
 // P2RF header) and documents (JSONL {"id", "text"} in the same order),
 // applies a uniformly random permutation (so the released index j is a
 // random label carrying no corpus metadata), quantizes with the shared
 // quantizer, and writes the same layout as DealerSetup with the real
-// texts, plus dealer/owner_map.jsonl (the data owner keeps the map from j
+// texts, plus owner/owner_map.jsonl (the data owner keeps the map from j
 // to the original id). A document whose id + text do not fit doc_len is
 // an error unless truncate is set (the text is cut and counted in
 // *truncated_out). Re-encrypting a document after an update must draw a

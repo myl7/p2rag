@@ -185,8 +185,20 @@ def setup_dir(N, ties=False):
     return os.path.join(REPO_SETUP, name)
 
 
+def check_setup_layout(d):
+    dealer_file = os.path.join(d, "dealer", "dealer.bin")
+    if (os.path.exists(os.path.join(d, "dealer", "X.bin")) or
+            os.path.exists(os.path.join(d, "dealer", "owner_map.jsonl")) or
+            (os.path.exists(dealer_file) and os.path.getsize(dealer_file) != 36) or
+            (os.path.exists(os.path.join(d, "public.bin")) and
+             not os.path.exists(os.path.join(d, "owner", "X.bin")))):
+        raise RuntimeError(f"legacy or incomplete setup at {d}; keep it private and "
+                           "select a fresh REPO_SETUP directory")
+
+
 def ensure_setup(N, ties=False):
     d = setup_dir(N, ties)
+    check_setup_layout(d)
     if not os.path.exists(os.path.join(d, "public.bin")) or \
             not os.path.exists(os.path.join(d, "s0", "K.bin")):
         os.makedirs(REPO_SETUP, exist_ok=True)
@@ -434,7 +446,7 @@ def _query_once(N, k, threads, delay_ns, bw_bps, setup, tmp_setup,
                 f"--out {stats1}")
         cmdu = (f"{BIN}/p2rag_user --port0 {port_u0} --port1 {port_u1} "
                 f"--queries 1 --N {N} --k {k} "
-                f"--x-file {setup}/dealer/X.bin "
+                f"--x-file {setup}/owner/X.bin "
                 f"--public {setup}/public.bin "
                 f"--out {verify} --seed {os.urandom(16).hex()}")
         return cmd0, cmd1, cmdu
@@ -938,7 +950,7 @@ class Deployment:
         return (f"{self.bind_user} {self.h0.bin}/p2rag_user --host0 {self.ip[0]} "
                 f"--port0 {self.port_u[0]} --host1 {self.ip[1]} --port1 "
                 f"{self.port_u[1]} --queries {nq} --N {self.N} --k {k} "
-                f"--x-file {self.setup0}/dealer/X.bin --public "
+                f"--x-file {self.setup0}/owner/X.bin --public "
                 f"{self.setup0}/public.bin --layout-cache {self.layout_cache} "
                 f"--out {out} --seed {seed} --user-id {user_id} "
                 f"--defer-verify {1 if defer else 0}")
@@ -948,7 +960,7 @@ class Deployment:
                f"{self.bind_user} {self.h0.bin}/p2rag_user --host0 {self.ip[0]} "
                f"--port0 {self.port_u[0]} --host1 {self.ip[1]} --port1 "
                f"{self.port_u[1]} --queries 1 --N {self.N} --k {k} "
-               f"--x-file {self.setup0}/dealer/X.bin --public "
+               f"--x-file {self.setup0}/owner/X.bin --public "
                f"{self.setup0}/public.bin --layout-cache {self.layout_cache} "
                f"--out {self.user_out} --seed {os.urandom(16).hex()} "
                f"--user-id {user_id} "
@@ -1237,6 +1249,7 @@ def f6_setup(N, onetime, L=512):
     servers' E.bin are one file (hard link), so the page cache holds E
     once for both servers."""
     d = os.path.join(REPO_SETUP, f"F6_N{N}" if L == 512 else f"F6_L{L}_N{N}")
+    check_setup_layout(d)
     if os.path.exists(os.path.join(d, "public.bin")) and \
             os.path.exists(os.path.join(d, "s1", "K.bin")):
         return d
@@ -1390,7 +1403,7 @@ def f6_throughput(args, git):
                                             text=True) if not has_rows \
                             else subprocess.run(
                             f"{BIN}/p2rag_user --verify-rows {outs[i]} --N {N} "
-                            f"--k {k} --x-file {setup}/dealer/X.bin --seed "
+                            f"--k {k} --x-file {setup}/owner/X.bin --seed "
                             f"{seeds[i]}", shell=True, capture_output=True,
                             text=True)
                         ok_rows = [r for r in rows if r.get("mismatches") == 0
